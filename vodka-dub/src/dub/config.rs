@@ -28,7 +28,8 @@ pub enum Mode {
     Off,
     /// Phase 0: log speech lines and voices to `trace/*.jsonl`.
     Trace,
-    /// Phase 1: save each spoken line's English audio and its manifest row.
+    /// Phase 1: save each untranslated line's English audio and its manifest
+    /// row; lines that already have Portuguese audio are dubbed.
     Dump,
     /// Phases 2-3: play the Portuguese audio in place of the English.
     Dub,

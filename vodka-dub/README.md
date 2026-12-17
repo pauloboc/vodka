@@ -24,8 +24,10 @@ VODKA loads the DLL by itself. The mod loader does not look inside the `vodka-du
 | Mode | What it does |
 |------|--------------|
 | `trace` | Phase 0: records the speech lines the game plays and the decoder voices in `trace\trace-*.jsonl` |
-| `dump` | Phase 1: saves each English line as `en\<id>.wav` and a row in `manifest.tsv` |
-| `on` | Phases 2 and 3: plays `ptbr\<id>.wav` in place of the English line |
+| `dump` | Phase 1: saves each untranslated English line as `en\<id>.wav` and a row in `manifest.tsv`; lines that already have `ptbr\<id>.wav` are dubbed as in `on` |
+| `on` | Phases 2 and 3: plays `ptbr\<id>.wav` in place of the English line; a line without one plays in English |
+
+While producing the dub, leave `mode = dump`: translated lines play in Portuguese and new lines keep being collected, with no mode switch. Ship `mode = on` to players, so that nothing is written to their disk.
 | `off` | Turns the mod off |
 
 The `LARP_DUB` environment variable also sets the mode and wins over `dub.ini`. The mod logs what it does to `vodka-dub\vodka-dub.log`.
@@ -55,7 +57,7 @@ The `LARP_DUB` environment variable also sets the mode and wins over `dub.ini`. 
 
    Shows coverage, which lines will be sped up or cut, unreadable files and what is left to translate.
 
-5. **Play** with `mode = on`.
+5. **Keep playing** with `mode = dump`. New `ptbr\` files are picked up at the next game start: those lines play in Portuguese and are no longer saved.
 
 ## How it works
 

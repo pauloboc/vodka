@@ -48,6 +48,11 @@ impl State {
             Self::Done => "dubbed",
         }
     }
+
+    /// Whether the voice played (or is playing) a Portuguese line.
+    pub fn replaced(&self) -> bool {
+        matches!(self, Self::Dubbing { audio: Some(_), .. } | Self::Done)
+    }
 }
 
 /// One packet of a voice. `hash` is the packet's print when it was taken
@@ -177,6 +182,7 @@ mod tests {
         let id = VoiceId { codec: Codec::Opus, owner: 0xB0, index: 0 };
         apply(&mut voice, id, Some(77), &mut Pcm::F32(&mut samples), &pack, &config);
         assert!(matches!(voice.sub, State::English));
+        assert!(!voice.sub.replaced());
         assert!(samples.iter().all(|&s| s == 0.5));
     }
 
@@ -191,6 +197,8 @@ mod tests {
         let id = VoiceId { codec: Codec::Opus, owner: 0xB1, index: 0 };
         apply(&mut voice, id, Some(1), &mut Pcm::F32(&mut samples), &pack, &config);
         assert_eq!(voice.sub.name(), "waiting");
+        // Muted while loading, but nothing Portuguese played: still dumped.
+        assert!(!voice.sub.replaced());
         assert!(samples.iter().all(|&s| s == 0.0));
         // The second print moves the voice to line b.
         voice.position += 480;

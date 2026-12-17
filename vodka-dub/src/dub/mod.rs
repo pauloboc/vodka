@@ -7,7 +7,8 @@
 //! with them:
 //!
 //! * `trace` (phase 0): a log of lines and voices, to check how they pair ([`trace`], [`correlate`]);
-//! * `dump` (phase 1): each line's English audio and `manifest.tsv`, for translation ([`dump`], [`manifest`]);
+//! * `dump` (phase 1): each untranslated line's English audio and `manifest.tsv`, for translation
+//!   ([`dump`], [`manifest`]), while lines that already have Portuguese audio are dubbed as in `on`;
 //! * `on` (phases 2-3): the Portuguese line in place of the English one
 //!   ([`pack`], [`loader`], [`substitute`]), fitted to its timing ([`resample`], [`stretch`]).
 //!
@@ -178,11 +179,17 @@ fn build() -> Option<Runtime> {
     if config.trace {
         trace::start(&config.dir);
     }
+    // Dump dubs what is already translated too, so a session never has to
+    // switch modes: translated lines play in Portuguese, the rest are saved.
     let pack = match config.mode {
-        Mode::Dub => match Pack::load(&config.dir) {
+        Mode::Dub | Mode::Dump => match Pack::load(&config.dir) {
             Ok(pack) => Some(pack),
-            Err(e) => {
+            Err(e) if config.mode == Mode::Dub => {
                 tracing::warn!("dubbing: no Portuguese lines, the game stays in English: {e}");
+                None
+            }
+            Err(e) => {
+                tracing::info!("dubbing: no Portuguese lines yet, every line plays in English: {e}");
                 None
             }
         },
@@ -298,6 +305,8 @@ pub fn owner_gone(codec: Codec, owner: usize) {
 fn finish(rt: &Runtime, id: VoiceId, mut voice: Voice) {
     let names = correlate::names(id);
     let outcome = match voice.capture.take() {
+        // Already translated: nothing to save.
+        Some(_) if voice.sub.replaced() => voice.sub.name(),
         Some(capture) => dump::finish(id, capture, &voice.prints, names.as_ref(), rt.config.dump_all),
         None => voice.sub.name(),
     };
@@ -375,17 +384,13 @@ pub fn voice_packet(id: VoiceId, packet: &[u8], rate: u32, channels: usize, mut 
             .num("frames", voice.position)
             .send();
     }
-    match config.mode {
-        Mode::Dump if config.speech_channels(channels) => {
-            let max = config.max_capture.as_secs();
-            voice.capture.get_or_insert_with(|| dump::Capture::new(rate, channels, max)).push(&pcm);
-        }
-        Mode::Dub => {
-            if let Some(pack) = &rt.pack {
-                substitute::apply(voice, id, hash, &mut pcm, pack, config);
-            }
-        }
-        _ => {}
+    // The English samples are captured before dubbing writes over them.
+    if config.mode == Mode::Dump && config.speech_channels(channels) {
+        let max = config.max_capture.as_secs();
+        voice.capture.get_or_insert_with(|| dump::Capture::new(rate, channels, max)).push(&pcm);
+    }
+    if let Some(pack) = &rt.pack {
+        substitute::apply(voice, id, hash, &mut pcm, pack, config);
     }
     voice.position += frames;
     voice.packets += 1;
