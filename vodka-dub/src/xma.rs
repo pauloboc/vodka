@@ -12,15 +12,19 @@
 //! contexts are) and `AcpHalCreate`, whose object gets a copy of its method
 //! table with `submit` in our hands. Then:
 //!
-//! * at an enable, the voice is known by the hashes of its first input
-//!   packets, which are the game's own file bytes. A voice with Portuguese
-//!   audio gets its ring's address (word 7) pointed at a scratch ring of
-//!   ours: VODKA decodes the English there, and the game's own ring is
-//!   filled with Portuguese samples ahead of its reads, so nothing races the
-//!   decoder;
+//! The game plays a sound in chunks of a ring's worth, each its own enable
+//! and disable, the next starting where the last stopped; the chunks of one
+//! input make a line. Then:
+//!
+//! * at a line's first enable, it is known by the hashes of the input
+//!   packets it starts from, which are the game's own file bytes. While a
+//!   line with Portuguese audio plays, each chunk's ring address (word 7) is
+//!   pointed at a scratch ring of ours: VODKA decodes the English there, and
+//!   the game's own ring is filled with Portuguese samples ahead of its
+//!   reads, so nothing races the decoder;
 //! * at a read advance, the blocks the game just took are the English,
-//!   saved for translation (dump), and every block it has not read yet gets
-//!   the Portuguese samples of its place in the line;
+//!   saved for translation (dump) once the line is over, and every block it
+//!   has not read yet gets the Portuguese samples of its place in the line;
 //! * at a disable, the ring's address is given back.
 
 use std::collections::HashMap;
@@ -28,7 +32,7 @@ use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::dub::trace::{self, Event};
 use crate::dub::{self, Codec, Pcm, Ready, VoiceId};
@@ -50,8 +54,10 @@ const BLOCK_SAMPLES: usize = BLOCK_BYTES / 2;
 const MAX_BLOCKS: usize = 31;
 const PACKET_BYTES: usize = 2048;
 const SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-/// Input packets hashed to know a voice by.
+/// Input packets hashed to know a line by.
 const PRINT_PACKETS: usize = 2;
+/// The read position's bits in word 2.
+const READ_BITS: u32 = (1 << 26) - 1;
 
 /// The import slots used, offsets in the game image.
 pub struct Slots {
@@ -214,6 +220,10 @@ struct Shape {
     /// The input decoding starts from: its device address and packets.
     input: u32,
     packets: u32,
+    /// Both inputs' addresses.
+    inputs: [u32; 2],
+    /// Where decoding starts in the input, in bits.
+    read_bit: u32,
     ring: u32,
 }
 
@@ -235,6 +245,8 @@ impl Shape {
             loops: (w[0] >> 12) & 0xff,
             input: input & !0x7ff,
             packets: if valid == 0 { 0 } else { packets },
+            inputs: [w[5] & !0x7ff, w[6] & !0x7ff],
+            read_bit: w[2] & READ_BITS,
             ring: w[7],
         }
     }
@@ -251,7 +263,18 @@ fn host(apu: u32) -> usize {
     map(apu) as usize
 }
 
-// Voices.
+// Lines.
+//
+// The game does not play a sound in one enable: it has a ring's worth
+// decoded (about 90 ms), takes it, disables the context and soon enables one
+// again, often another, at the read position where the last chunk stopped.
+// A line is the chain of those chunks: one input, its read position moving
+// on, no long pause.
+
+/// How long a line may go without a chunk before it is over.
+const GAP: Duration = Duration::from_millis(1500);
+/// How far past where the last chunk stopped decoding the next may start.
+const SLACK_BITS: u32 = (PACKET_BYTES * 8) as u32;
 
 enum Plan {
     English,
@@ -270,93 +293,194 @@ impl Plan {
     }
 }
 
-struct Voice {
-    shape: Shape,
+struct Line {
+    rate: u32,
+    channels: usize,
+    /// Both inputs of its last chunk, and the one decoding started from.
+    inputs: [u32; 2],
+    input: u32,
+    /// Read positions: where its first and last chunks started, and where
+    /// decoding stood when the last one was disabled.
+    start_bit: u32,
+    last_bit: u32,
+    end_bit: u32,
     prints: Vec<u64>,
-    /// The game's ring.
-    ring: usize,
-    /// The scratch ring VODKA decodes into while the voice is redirected.
-    scratch: Option<(u32, usize)>,
-    /// Samples (all channels) the game has taken.
+    /// Samples (all channels) the game has taken, every chunk.
     taken: u64,
     capture: Option<dub::Capture>,
     plan: Plan,
+    chunks: u32,
+    first: Instant,
+    last: Instant,
+    /// The context its current chunk plays on.
+    playing: Option<u32>,
+}
+
+impl Line {
+    /// Whether a chunk about to start goes on from this line.
+    fn continued_by(&self, shape: &Shape, now: Instant) -> bool {
+        let moved_on = if shape.input == self.input {
+            shape.read_bit > self.last_bit && shape.read_bit <= self.end_bit.saturating_add(SLACK_BITS)
+        } else {
+            // The other input buffer: its read position starts over.
+            self.inputs.contains(&shape.input)
+        };
+        self.playing.is_none()
+            && now.saturating_duration_since(self.last) < GAP
+            && (self.rate, self.channels) == (shape.rate, shape.channels)
+            && moved_on
+    }
+}
+
+/// A context's chunk of a line.
+struct Chunk {
+    line: u64,
+    shape: Shape,
+    /// The game's ring.
+    ring: usize,
+    /// The scratch ring VODKA decodes into while the chunk is redirected.
+    scratch: Option<(u32, usize)>,
+    taken: u64,
     since: Instant,
 }
 
-static VOICES: LazyLock<Mutex<HashMap<u32, Voice>>> = LazyLock::new(Mutex::default);
+#[derive(Default)]
+struct State {
+    chunks: HashMap<u32, Chunk>,
+    lines: HashMap<u64, Line>,
+    next: u64,
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 /// A scratch ring per context, made once: device address and host address.
 static SCRATCH: LazyLock<Mutex<HashMap<u32, (u32, usize)>>> = LazyLock::new(Mutex::default);
 static FIRST: AtomicU32 = AtomicU32::new(0);
 
-fn voices() -> MutexGuard<'static, HashMap<u32, Voice>> {
-    VOICES.lock().unwrap_or_else(|e| e.into_inner())
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A context is about to be enabled (before VODKA sees the command).
 fn start(index: u32) {
-    let old = voices().remove(&index);
-    if let Some(old) = old {
-        finish(index, old, true);
+    let now = Instant::now();
+    let mut guard = state();
+    let st = &mut *guard;
+    if let Some(old) = st.chunks.remove(&index) {
+        end_chunk(&mut st.lines, index, old, true);
     }
-    let shape = Shape::parse(std::array::from_fn(|w| get(index, w)));
+    close_stale(&mut st.lines, now);
+    let words: [u32; 10] = std::array::from_fn(|w| get(index, w));
+    let shape = Shape::parse(words);
     let ring = host(shape.ring);
-    if shape.blocks == 0 || ring == 0 {
+    if shape.blocks == 0 || ring == 0 || shape.packets == 0 {
         return;
     }
-    let prints = prints(shape.input, shape.packets);
+    let found = st.lines.iter().filter(|(_, l)| l.continued_by(&shape, now)).max_by_key(|(_, l)| l.last).map(|(&id, _)| id);
+    let (id, new) = match found {
+        Some(id) => (id, false),
+        None => {
+            st.next += 1;
+            st.lines.insert(st.next, new_line(&shape, now));
+            (st.next, true)
+        }
+    };
+    let Some(line) = st.lines.get_mut(&id) else { return };
+    line.playing = Some(index);
+    line.chunks += 1;
+    line.last_bit = shape.read_bit;
+    line.input = shape.input;
+    line.inputs = shape.inputs;
+    line.last = now;
+    let mut chunk = Chunk { line: id, shape, ring, scratch: None, taken: 0, since: now };
+    if !matches!(line.plan, Plan::English) {
+        redirect(index, &mut chunk, line);
+    }
+    if trace::enabled() {
+        let mut e = Event::new("xma_start")
+            .num("index", index)
+            .num("line", id)
+            .str("new", if new { "1" } else { "0" })
+            .num("read_bit", shape.read_bit)
+            .str("input", &format!("{:08x}", shape.input))
+            .num("packets", shape.packets)
+            .num("blocks", shape.blocks)
+            .num("at", line.taken / line.channels as u64);
+        if new {
+            let name = match &line.plan {
+                Plan::Waiting(e) | Plan::Dubbing(e, _) => dub::line_name(*e),
+                Plan::English => String::new(),
+            };
+            e = e
+                .num("rate", shape.rate)
+                .num("channels", shape.channels)
+                .num("loops", shape.loops)
+                .str("words", &words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "))
+                .str("prints", &prints_text(&line.prints))
+                .str("plan", line.plan.name())
+                .str("name", &name);
+        }
+        e.send();
+    }
+    st.chunks.insert(index, chunk);
+}
+
+fn new_line(shape: &Shape, now: Instant) -> Line {
+    let prints = prints(shape);
     if FIRST.fetch_add(1, Ordering::Relaxed) == 0 {
-        tracing::info!(index, prints = prints.len(), "xma: first voice seen");
+        tracing::info!(prints = prints.len(), "xma: first line seen");
     }
     // Looping voices are music and ambience, never a line.
-    let line = shape.loops == 0 && !prints.is_empty();
+    let speech = shape.loops == 0 && !prints.is_empty();
     let mut plan = Plan::English;
-    if line && let Some(entry) = dub::line_for(&prints, shape.rate, shape.channels) {
+    if speech && let Some(entry) = dub::line_for(&prints, shape.rate, shape.channels) {
         plan = match dub::line_audio(entry) {
             Ready::Now(audio) => Plan::Dubbing(entry, audio),
             Ready::Later => Plan::Waiting(entry),
             Ready::Never => Plan::English,
         };
     }
-    let capture =
-        (line && matches!(plan, Plan::English) && dub::dumping(Codec::Xma, shape.channels)).then(|| dub::new_capture(shape.rate, shape.channels));
-    let mut voice = Voice { shape, prints, ring, scratch: None, taken: 0, capture, plan, since: Instant::now() };
-    if !matches!(voice.plan, Plan::English) {
-        redirect(index, &mut voice);
+    let capture = (speech && matches!(plan, Plan::English) && dub::dumping(Codec::Xma, shape.channels))
+        .then(|| dub::new_capture(shape.rate, shape.channels));
+    Line {
+        rate: shape.rate,
+        channels: shape.channels,
+        inputs: shape.inputs,
+        input: shape.input,
+        start_bit: shape.read_bit,
+        last_bit: shape.read_bit,
+        end_bit: shape.read_bit,
+        prints,
+        taken: 0,
+        capture,
+        plan,
+        chunks: 0,
+        first: now,
+        last: now,
+        playing: None,
     }
-    if trace::enabled() {
-        let line = match &voice.plan {
-            Plan::Waiting(e) | Plan::Dubbing(e, _) => dub::line_name(*e),
-            Plan::English => String::new(),
-        };
-        Event::new("xma_start")
-            .num("index", index)
-            .num("rate", shape.rate)
-            .num("channels", shape.channels)
-            .num("loops", shape.loops)
-            .num("blocks", shape.blocks)
-            .num("packets", shape.packets)
-            .str("prints", &prints_text(&voice.prints))
-            .str("plan", voice.plan.name())
-            .str("line", &line)
-            .send();
-    }
-    voices().insert(index, voice);
 }
 
-/// Hashes of a voice's first input packets.
-fn prints(input: u32, packets: u32) -> Vec<u64> {
-    let at = host(input);
+/// What a line is known by: hashes of the input packets from its first read
+/// position on (the game's own file bytes), and that position's bit within
+/// its packet. Where the input lies in memory does not count.
+fn prints(shape: &Shape) -> Vec<u64> {
+    let at = host(shape.input);
     if at == 0 {
         return Vec::new();
     }
-    (0..(packets as usize).min(PRINT_PACKETS))
+    let packet_bits = (PACKET_BYTES * 8) as u32;
+    let first = (shape.read_bit / packet_bits) as usize;
+    let mut prints: Vec<u64> = (first..(shape.packets as usize).min(first + PRINT_PACKETS))
         .map(|i| {
             // SAFETY: the input the game named, `packets` whole packets in VODKA's heap.
             let packet = unsafe { std::slice::from_raw_parts((at + i * PACKET_BYTES) as *const u8, PACKET_BYTES) };
             dub::print(packet)
         })
-        .collect()
+        .collect();
+    if !prints.is_empty() {
+        prints.push(u64::from(shape.read_bit % packet_bits));
+    }
+    prints
 }
 
 fn prints_text(prints: &[u64]) -> String {
@@ -364,25 +488,25 @@ fn prints_text(prints: &[u64]) -> String {
 }
 
 /// Points the context at a scratch ring and fills the game's ring ahead.
-fn redirect(index: u32, voice: &mut Voice) {
+fn redirect(index: u32, chunk: &mut Chunk, line: &mut Line) {
     let Some(scratch) = scratch(index) else {
-        voice.plan = Plan::English;
+        line.plan = Plan::English;
         return;
     };
     let Some(word) = cell(index, 7) else { return };
     word.store(scratch.0, Ordering::Release);
-    voice.scratch = Some(scratch);
-    write_ahead(index, voice);
+    chunk.scratch = Some(scratch);
+    write_ahead(index, chunk, line);
 }
 
 /// Gives the context its own ring back, with what VODKA already decoded
 /// into the scratch ring and the game has not read.
-fn restore(index: u32, voice: &mut Voice) {
-    let Some((apu, at)) = voice.scratch.take() else { return };
+fn restore(index: u32, chunk: &mut Chunk) {
+    let Some((apu, at)) = chunk.scratch.take() else { return };
     if let Some(word) = cell(index, 7)
-        && word.compare_exchange(apu, voice.shape.ring, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        && word.compare_exchange(apu, chunk.shape.ring, Ordering::AcqRel, Ordering::Acquire).is_ok()
     {
-        let blocks = voice.shape.blocks as usize;
+        let blocks = chunk.shape.blocks as usize;
         let read = (get(index, 9) & 31) as usize % blocks;
         let write = ((get(index, 0) >> 27) & 31) as usize % blocks;
         let full = (get(index, 1) >> 31) & 1 == 0;
@@ -392,14 +516,13 @@ fn restore(index: u32, voice: &mut Voice) {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     (at + b * BLOCK_BYTES) as *const u8,
-                    (voice.ring + b * BLOCK_BYTES) as *mut u8,
+                    (chunk.ring + b * BLOCK_BYTES) as *mut u8,
                     BLOCK_BYTES,
                 );
             }
         }
     }
 }
-
 /// Blocks published and not read yet.
 fn unread(read: usize, write: usize, full: bool, blocks: usize) -> usize {
     match (write + blocks - read) % blocks {
@@ -431,17 +554,17 @@ fn scratch(index: u32) -> Option<(u32, usize)> {
 
 /// Every block the game has not read gets the samples of its place in the
 /// line (silence while waiting, and past the line's end).
-fn write_ahead(index: u32, voice: &Voice) {
-    let audio = match &voice.plan {
+fn write_ahead(index: u32, chunk: &Chunk, line: &Line) {
+    let audio = match &line.plan {
         Plan::Dubbing(_, audio) => Some(audio.as_slice()),
         Plan::Waiting(_) => None,
         Plan::English => return,
     };
-    let blocks = voice.shape.blocks as usize;
+    let blocks = chunk.shape.blocks as usize;
     let read = (get(index, 9) & 31) as usize % blocks;
     // SAFETY: the game's ring, `blocks` blocks of VODKA's heap.
-    let ring = unsafe { std::slice::from_raw_parts_mut(voice.ring as *mut u8, blocks * BLOCK_BYTES) };
-    fill(ring, read, voice.taken as usize, audio);
+    let ring = unsafe { std::slice::from_raw_parts_mut(chunk.ring as *mut u8, blocks * BLOCK_BYTES) };
+    fill(ring, read, line.taken as usize, audio);
 }
 
 /// Fills a ring from block `read` on with `audio` from sample `taken`.
@@ -461,17 +584,18 @@ fn fill(ring: &mut [u8], read: usize, taken: usize, audio: Option<&[f32]>) {
 /// The game took `blocks` blocks (before VODKA moves its read block on):
 /// those are the English samples, kept for the dump.
 fn taken(index: u32, blocks: u32) {
-    let mut voices = voices();
-    let Some(voice) = voices.get_mut(&index) else { return };
-    let Some(capture) = &mut voice.capture else { return };
-    let size = voice.shape.blocks as usize;
+    let mut guard = state();
+    let st = &mut *guard;
+    let Some(chunk) = st.chunks.get(&index) else { return };
+    let Some(capture) = st.lines.get_mut(&chunk.line).and_then(|l| l.capture.as_mut()) else { return };
+    let size = chunk.shape.blocks as usize;
     let count = (blocks as usize).min(size);
     let read = (get(index, 9) & 31) as usize % size;
     let mut samples = Vec::with_capacity(count * BLOCK_SAMPLES);
     for k in 0..count {
         let block = (read + k) % size;
         // SAFETY: block `block` of the game's ring.
-        let bytes = unsafe { std::slice::from_raw_parts((voice.ring + block * BLOCK_BYTES) as *const u8, BLOCK_BYTES) };
+        let bytes = unsafe { std::slice::from_raw_parts((chunk.ring + block * BLOCK_BYTES) as *const u8, BLOCK_BYTES) };
         samples.extend(bytes.as_chunks::<2>().0.iter().map(|&b| i16::from_le_bytes(b)));
     }
     capture.push(&Pcm::I16(&mut samples));
@@ -479,44 +603,88 @@ fn taken(index: u32, blocks: u32) {
 
 /// VODKA moved the read block on (and may have refilled the ring).
 fn advanced(index: u32, blocks: u32) {
-    let mut voices = voices();
-    let Some(voice) = voices.get_mut(&index) else { return };
-    voice.taken += u64::from(blocks) * BLOCK_SAMPLES as u64;
-    if let Plan::Waiting(entry) = voice.plan {
+    let mut guard = state();
+    let st = &mut *guard;
+    let Some(chunk) = st.chunks.get_mut(&index) else { return };
+    let Some(line) = st.lines.get_mut(&chunk.line) else { return };
+    let samples = u64::from(blocks) * BLOCK_SAMPLES as u64;
+    chunk.taken += samples;
+    line.taken += samples;
+    if let Plan::Waiting(entry) = line.plan {
         match dub::line_audio(entry) {
-            Ready::Now(audio) => voice.plan = Plan::Dubbing(entry, audio),
-            Ready::Later if voice.taken / voice.shape.channels as u64 <= dub::wait_frames(voice.shape.rate) => {}
+            Ready::Now(audio) => line.plan = Plan::Dubbing(entry, audio),
+            Ready::Later if line.taken / line.channels as u64 <= dub::wait_frames(line.rate) => {}
             _ => {
                 tracing::debug!(index, id = %dub::line_name(entry), "xma: line not ready in time, kept in English");
-                voice.plan = Plan::English;
-                restore(index, voice);
+                line.plan = Plan::English;
+                restore(index, chunk);
             }
         }
     }
-    write_ahead(index, voice);
+    write_ahead(index, chunk, line);
 }
 
 /// The context was disabled.
 fn end(index: u32) {
-    let voice = voices().remove(&index);
-    if let Some(voice) = voice {
-        finish(index, voice, false);
+    let mut guard = state();
+    let st = &mut *guard;
+    if let Some(chunk) = st.chunks.remove(&index) {
+        end_chunk(&mut st.lines, index, chunk, false);
     }
 }
 
-fn finish(index: u32, mut voice: Voice, restarted: bool) {
-    restore(index, &mut voice);
-    let outcome = match voice.capture.take() {
-        Some(capture) => dub::finish_capture(VoiceId::xma(index as usize), capture, &voice.prints),
-        None => voice.plan.name(),
-    };
+fn end_chunk(lines: &mut HashMap<u64, Line>, index: u32, mut chunk: Chunk, restarted: bool) {
+    restore(index, &mut chunk);
+    let read_bit = get(index, 2) & READ_BITS;
+    if let Some(line) = lines.get_mut(&chunk.line) {
+        if line.playing == Some(index) {
+            line.playing = None;
+        }
+        line.end_bit = read_bit;
+        line.last = Instant::now();
+    }
     if trace::enabled() {
         Event::new("xma_end")
             .num("index", index)
-            .num("frames", voice.taken / voice.shape.channels as u64)
-            .float("ms", voice.since.elapsed().as_secs_f64() * 1000.0)
-            .str("outcome", outcome)
+            .num("line", chunk.line)
+            .num("read_bit", read_bit)
+            .num("frames", chunk.taken / chunk.shape.channels as u64)
+            .float("ms", chunk.since.elapsed().as_secs_f64() * 1000.0)
             .str("restarted", if restarted { "1" } else { "0" })
+            .send();
+    }
+}
+
+/// Lines with no chunk for a while are over: saved for translation if
+/// captured.
+fn close_stale(lines: &mut HashMap<u64, Line>, now: Instant) {
+    let over: Vec<u64> = lines
+        .iter()
+        .filter(|(_, l)| l.playing.is_none() && now.saturating_duration_since(l.last) >= GAP)
+        .map(|(&id, _)| id)
+        .collect();
+    for id in over {
+        if let Some(line) = lines.remove(&id) {
+            close(id, line);
+        }
+    }
+}
+
+fn close(id: u64, mut line: Line) {
+    let outcome = match line.capture.take() {
+        Some(capture) => dub::finish_capture(VoiceId::xma(id as usize), capture, &line.prints),
+        None => line.plan.name(),
+    };
+    if trace::enabled() {
+        Event::new("xma_line")
+            .num("line", id)
+            .num("chunks", line.chunks)
+            .num("frames", line.taken / line.channels as u64)
+            .float("ms", line.last.saturating_duration_since(line.first).as_secs_f64() * 1000.0)
+            .num("start_bit", line.start_bit)
+            .num("end_bit", line.end_bit)
+            .str("prints", &prints_text(&line.prints))
+            .str("outcome", outcome)
             .send();
     }
 }
@@ -536,10 +704,48 @@ mod tests {
         let s = Shape::parse(w);
         assert_eq!((s.blocks, s.channels, s.rate, s.loops), (8, 2, 48_000, 0));
         assert_eq!((s.input, s.packets, s.ring), (0x0012_3000, 12, 0x0004_0000));
+        assert_eq!(s.read_bit, 0);
+        w[2] = 0x8000_1234;
+        assert_eq!(Shape::parse(w).read_bit, 0x1234);
         // Input 0 not valid: decoding starts from input 1.
         w[0] = 12 | (2 << 20) | (8 << 22) | (255 << 12);
         let s = Shape::parse(w);
         assert_eq!((s.input, s.packets, s.loops), (0x0099_0000, 5, 255));
+    }
+
+    #[test]
+    fn chains_chunks_into_lines() {
+        let mut w = [0u32; 10];
+        w[0] = 40 | (1 << 20) | (23 << 22);
+        w[1] = 1 << 27;
+        w[2] = 32;
+        w[5] = 0x0010_0000;
+        w[6] = 0x0020_0000;
+        let first = Shape::parse(w);
+        let now = Instant::now();
+        let mut line = new_line(&first, now);
+        line.end_bit = 30_000;
+        let next = |bit: u32, input: u32| {
+            let mut v = w;
+            v[2] = bit;
+            v[4] = if input == 1 { 1 << 31 } else { 0 };
+            v[0] |= 2 << 20;
+            v[1] |= 40;
+            Shape::parse(v)
+        };
+        // Where the last chunk stopped, or a little before it.
+        assert!(line.continued_by(&next(30_000, 0), now));
+        assert!(line.continued_by(&next(20_000, 0), now));
+        // Back at the start, or far ahead: another sound.
+        assert!(!line.continued_by(&next(32, 0), now));
+        assert!(!line.continued_by(&next(30_000 + SLACK_BITS + 1, 0), now));
+        // On to the other input buffer.
+        assert!(line.continued_by(&next(32, 1), now));
+        // Still playing, or quiet too long.
+        line.playing = Some(3);
+        assert!(!line.continued_by(&next(30_000, 0), now));
+        line.playing = None;
+        assert!(!line.continued_by(&next(30_000, 0), now + GAP));
     }
 
     #[test]

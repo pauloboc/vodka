@@ -64,11 +64,12 @@ The `LARP_DUB` environment variable also sets the mode and wins over `dub.ini`. 
 - **Finding the game.** VODKA loads mods before it maps the game. A mod thread reads the game's `.exe`, taken from the `vodka.exe run <exe>` command line, and waits for a module with the same image size to appear. Then it installs its hooks.
 - **Line names.** A detour on `aud_speech_line_play_q` (build 1.0.2.1) records the name of each speech line the game plays. On another build the checked bytes do not match and the hook is not installed. Lines are still recognised by their audio, but they are not loaded ahead of time, and dump only saves unnamed voices (`dump_all = 1`).
 - **Audio.** The mod takes over the `xapu.dll` import slots (`XApuDequeueResult`, `XApuConnect`, `XApuDisconnect`). Each decode result carries the Opus packet and the float PCM, still in the game's memory. To recognise a line, the mod hashes its first sounding packets, which are always the same bytes. It then writes the Portuguese PCM in place before the game reads it. The game still applies 3D position, reverb, the phone or radio filter and volume.
+- **Dialogue (XMA).** Most of the game's dialogue is XMA, which VODKA decodes for `AcpHal.dll`. The mod takes over `AcpHalAllocateShapeContexts` (where the decoder contexts are) and `AcpHalCreate` (the command method). The game plays a sound in chunks of about 90 ms, each a separate enable of a context, the next starting where the last stopped; the mod chains the chunks of one input into a line. A line is recognised by the hashes of the input packets it starts from. While a translated line plays, VODKA decodes the English into a scratch ring and the game's own ring is filled with Portuguese samples ahead of its reads.
 - **Loading.** A thread reads the WAV, converts the rate and channels, fits the length and caches the result (`cache_mb`). A line that is not ready within `wait_ms` plays in English.
 
 ## Limitations
 
-- **Opus decoder only.** If the trace shows the lines use XMA, the mod cannot reach them, because XMA is decoded inside VODKA. For that case, `docs/core-integration.patch` holds a version built into VODKA's core that covers both.
+- **Ambience in the dump.** Many XMA sounds that are not speech also play once and are saved as `x-*.wav`. Listen before translating; `dump_min_ms` skips the short ones.
 - **Pointers kept by the game.** If the game stores the `xapu.dll` pointers before the mod takes over the slots, voices do not pass through the mod. The trace shows this as speech lines without voices.
 - **Sync.** Lip movement follows the English animation, and subtitles follow the language chosen in the game.
 - **Game patches.** The speech hook address has to be found again for each patch.
