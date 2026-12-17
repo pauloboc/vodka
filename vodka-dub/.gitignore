@@ -1,0 +1,5 @@
+/target
+/out
+/audio/ptbr/*
+!/audio/ptbr/.gitkeep
+/audio/manifest.tsv

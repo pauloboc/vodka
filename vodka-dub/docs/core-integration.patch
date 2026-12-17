@@ -1,0 +1,3209 @@
+diff --git a/README.md b/README.md
+index bc33695..f0e91a1 100644
+--- a/README.md
++++ b/README.md
+@@ -48,6 +48,10 @@ To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro
+ 
+ First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings → Graphics → First-person FOV** or use **F10 → HDR & FX** in the game. Select **Default** to keep the original camera, or choose 70° to 120°. The number is the base horizontal angle on a 16:9 screen. Zoom and camera effects can change the visible angle. **F7** switches camera mode on supported builds.
+ 
++### PT-BR dubbing
++
++**Settings → Game & Paths → PT-BR Dubbing** plays Portuguese voice files in place of the English speech. Your own pipeline makes the files. VODKA exports the English lines for it (**Dump English lines**) and checks how lines are recognized (**Trace**). The files live in the `dub` folder beside `vodka.exe`, which VODKA never ships. See [docs/dubbing.md](docs/dubbing.md).
++
+ ### HDR
+ 
+ Turn on HDR in Windows, enable **HDR10** in **Settings → Graphics**, then restart the game. Adjust the four sliders there or use **F10 → HDR & FX** for live changes. **Default** keeps the game's own picture settings. Other values override the game's HDR menu each time it applies settings.
+diff --git a/apps/larp/src/dub.rs b/apps/larp/src/dub.rs
+new file mode 100644
+index 0000000..eea6388
+--- /dev/null
++++ b/apps/larp/src/dub.rs
+@@ -0,0 +1,79 @@
++//! PT-BR dubbing: the title's speech line play, detoured to name each line
++//! for `larp_hle::dub` before the game plays it.
++//!
++//! `aud_speech_line_play_q(line, params)` (`larp_game::hooks::Speech`):
++//! `line+48` points at the line's description, whose `+0` and `+8` are its
++//! two names. Placed only when `LARP_DUB` is on; it then also takes the
++//! place of the diagnostics build's logging detour of the same function
++//! (`hooks::speech`), and logs the line itself.
++
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++
++/// `aud_speech_line_play_q` as it was.
++static LINE_PLAY: AtomicUsize = AtomicUsize::new(0);
++static INSTALLED: AtomicBool = AtomicBool::new(false);
++
++/// Whether the dubbing detour holds the speech line play (the diagnostics
++/// build's speech log asks).
++#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
++pub fn installed() -> bool {
++    INSTALLED.load(Ordering::Acquire)
++}
++
++/// A title string of at most 96 bytes, or `-` for a null pointer.
++fn title_str(at: usize) -> String {
++    if at == 0 {
++        return "-".into();
++    }
++    // SAFETY: a string the title reads in the same function.
++    let bytes = (0..96).map(|i| unsafe { ((at + i) as *const u8).read() }).take_while(|&b| b != 0);
++    String::from_utf8_lossy(&bytes.collect::<Vec<_>>()).into_owned()
++}
++
++/// In place of `aud_speech_line_play_q(line, params)`: names the line, then
++/// plays it as the game would.
++extern "system" fn line_play(line: usize, params: usize) -> u64 {
++    // SAFETY: the function as it was.
++    let original: extern "system" fn(usize, usize) -> u64 =
++        unsafe { std::mem::transmute(LINE_PLAY.load(Ordering::Acquire)) };
++    if line != 0 {
++        // SAFETY: the title's line, which the function reads the same way.
++        let (context, other) = unsafe {
++            let desc = ((line + 48) as *const usize).read();
++            if desc == 0 {
++                ("-".to_string(), "-".to_string())
++            } else {
++                (title_str((desc as *const usize).read()), title_str(((desc + 8) as *const usize).read()))
++            }
++        };
++        tracing::debug!(%context, %other, "speech line");
++        larp_hle::dub::speech_line(&context, &other);
++    }
++    original(line, params)
++}
++
++/// Starts dubbing and, when it is on, detours the speech line play. Call
++/// before the title runs.
++pub fn install(blake3_hex: &str, base: usize) {
++    larp_hle::dub::init();
++    if larp_hle::dub::mode() == larp_hle::dub::Mode::Off {
++        return;
++    }
++    let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.speech) else {
++        tracing::warn!(
++            "dubbing: no speech hook for this build: lines are still recognized by their audio, \
++             but the dump keeps only unnamed voices (LARP_DUB_DUMP_ALL=1) and nothing is loaded early"
++        );
++        return;
++    };
++    let f = s.line_play;
++    // SAFETY: the table is for this exact image (its hash), mapped at
++    // `base`, and no title code runs yet.
++    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, line_play as *const () as usize, &LINE_PLAY) } {
++        Ok(()) => {
++            INSTALLED.store(true, Ordering::Release);
++            tracing::info!("dubbing: speech lines hooked at title+{:#x}", f.rva);
++        }
++        Err(e) => tracing::warn!("dubbing: speech line hook at title+{:#x} not placed: {e}", f.rva),
++    }
++}
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index 3198191..bb5f54e 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -3089,6 +3089,10 @@ pub fn speech(blake3_hex: &str, base: usize) {
+         ("aud_speech_prepare_with_dsp_q", s.prepare_with_dsp, speech_prepare_with_dsp as *const () as usize, &PREPARE_WITH_DSP),
+     ];
+     for (name, f, hook, original) in hooks {
++        if std::ptr::eq(original, &LINE_PLAY) && crate::dub::installed() {
++            tracing::debug!("hook: {name} is held by dubbing, which logs each line (speech lines)");
++            continue;
++        }
+         // SAFETY: the table is for this exact image (its hash), mapped at
+         // `base`, and no title code runs yet.
+         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index b1b7384..06e8138 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -6,6 +6,7 @@
+ mod agility;
+ mod census;
+ mod copyback;
++mod dub;
+ mod first_person_fov;
+ mod heap_events;
+ mod hooks;
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index dfafdd8..27624f3 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -319,6 +319,8 @@ pub fn run(
+     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
+     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+     crate::hooks::mip_counts(&hash, image.base());
++    // PT-BR dubbing (`LARP_DUB`): before the diagnostics speech log, which leaves it the line play.
++    crate::dub::install(&hash, image.base());
+     #[cfg(feature = "diagnostics")]
+     crate::hooks::speech(&hash, image.base());
+     crate::hooks::video_planes(&hash, image.base());
+diff --git a/crates/larp-hle/src/dub/config.rs b/crates/larp-hle/src/dub/config.rs
+new file mode 100644
+index 0000000..c9f2ff2
+--- /dev/null
++++ b/crates/larp-hle/src/dub/config.rs
+@@ -0,0 +1,178 @@
++//! Dubbing settings, read once from the environment.
++//!
++//! | variable | values | default |
++//! |----------|--------|---------|
++//! | `LARP_DUB` | `off`, `trace` (phase 0), `dump` (phase 1), `on`/`dub` (phases 2-3) | `off` |
++//! | `LARP_DUB_DIR` | the dubbing folder (`manifest.tsv`, `en/`, `ptbr/`, `trace/`) | `dub` beside `vodka.exe` |
++//! | `LARP_DUB_TRACE` | `1`: also write the trace log outside `trace` mode | `0` |
++//! | `LARP_DUB_CODECS` | `opus`, `xma`, `opus,xma` | `opus,xma` |
++//! | `LARP_DUB_SPEECH_CHANNELS` | `mono` or `any`: voices matched to speech lines | `mono` |
++//! | `LARP_DUB_WINDOW_MS` | how far apart a speech line and its voice may start | `400` |
++//! | `LARP_DUB_DUMP_ALL` | `1`: dump voices with no speech line too | `0` |
++//! | `LARP_DUB_PRINTS` | sounding packets fingerprinted per line | `8` |
++//! | `LARP_DUB_MAX_STRETCH` | the most a longer Portuguese line is sped up | `1.25` |
++//! | `LARP_DUB_WAIT_MS` | how long a line stays muted waiting for its audio | `150` |
++//! | `LARP_DUB_CACHE_MB` | prepared Portuguese audio kept in memory | `384` |
++//! | `LARP_DUB_GAIN` | volume of the Portuguese audio | `1.0` |
++//! | `LARP_DUB_MAX_CAPTURE_S` | longest voice the dump keeps | `120` |
++
++use std::path::PathBuf;
++use std::str::FromStr;
++use std::time::Duration;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Mode {
++    Off,
++    /// Phase 0: log speech lines and voices to `trace/*.jsonl`.
++    Trace,
++    /// Phase 1: save each spoken line's English audio and its manifest row.
++    Dump,
++    /// Phases 2-3: play the Portuguese audio in place of the English.
++    Dub,
++}
++
++impl Mode {
++    pub fn parse(value: Option<&str>) -> Self {
++        let Some(value) = value else {
++            return Self::Off;
++        };
++        match value.trim().to_ascii_lowercase().as_str() {
++            "trace" => Self::Trace,
++            "dump" => Self::Dump,
++            "1" | "on" | "dub" | "ptbr" | "pt-br" => Self::Dub,
++            _ => Self::Off,
++        }
++    }
++
++    pub fn name(self) -> &'static str {
++        match self {
++            Self::Off => "off",
++            Self::Trace => "trace",
++            Self::Dump => "dump",
++            Self::Dub => "dub",
++        }
++    }
++}
++
++#[derive(Clone, Debug)]
++pub struct Config {
++    pub mode: Mode,
++    pub dir: PathBuf,
++    pub trace: bool,
++    pub opus: bool,
++    pub xma: bool,
++    /// Only mono voices are matched to speech lines (dialogue is mono).
++    pub mono_speech: bool,
++    pub window: Duration,
++    pub dump_all: bool,
++    pub prints: usize,
++    pub max_stretch: f64,
++    pub wait: Duration,
++    pub cache_bytes: usize,
++    pub gain: f32,
++    pub max_capture: Duration,
++}
++
++impl Config {
++    pub fn from_env() -> Self {
++        Self::from_lookup(|name| std::env::var(name).ok())
++    }
++
++    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
++        let var = |name: &str| lookup(name).filter(|v| !v.trim().is_empty());
++        let mode = Mode::parse(var("LARP_DUB").as_deref());
++        let codecs = var("LARP_DUB_CODECS").unwrap_or_else(|| "opus,xma".into()).to_ascii_lowercase();
++        let all = codecs.trim() == "all";
++        Self {
++            mode,
++            dir: var("LARP_DUB_DIR").map(PathBuf::from).unwrap_or_else(default_dir),
++            trace: mode == Mode::Trace || var("LARP_DUB_TRACE").is_some_and(|v| v.trim() == "1"),
++            opus: all || codecs.contains("opus"),
++            xma: all || codecs.contains("xma"),
++            mono_speech: !var("LARP_DUB_SPEECH_CHANNELS").is_some_and(|v| v.trim().eq_ignore_ascii_case("any")),
++            window: Duration::from_millis(number(&var, "LARP_DUB_WINDOW_MS", 400, 10, 10_000)),
++            dump_all: var("LARP_DUB_DUMP_ALL").is_some_and(|v| v.trim() == "1"),
++            prints: number(&var, "LARP_DUB_PRINTS", 8, 1, 64),
++            max_stretch: number(&var, "LARP_DUB_MAX_STRETCH", 1.25, 1.0, 2.0),
++            wait: Duration::from_millis(number(&var, "LARP_DUB_WAIT_MS", 150, 0, 2_000)),
++            cache_bytes: number::<usize>(&var, "LARP_DUB_CACHE_MB", 384, 16, 8_192) << 20,
++            gain: number(&var, "LARP_DUB_GAIN", 1.0, 0.0, 4.0),
++            max_capture: Duration::from_secs(number(&var, "LARP_DUB_MAX_CAPTURE_S", 120, 5, 1_800)),
++        }
++    }
++
++    pub fn codec(&self, codec: super::Codec) -> bool {
++        match codec {
++            super::Codec::Opus => self.opus,
++            super::Codec::Xma => self.xma,
++        }
++    }
++
++    /// Whether a voice with this many channels may be a speech line.
++    pub fn speech_channels(&self, channels: usize) -> bool {
++        !self.mono_speech || channels == 1
++    }
++}
++
++/// `dub` beside the executable.
++fn default_dir() -> PathBuf {
++    std::env::current_exe()
++        .ok()
++        .and_then(|exe| exe.parent().map(|dir| dir.join("dub")))
++        .unwrap_or_else(|| PathBuf::from("dub"))
++}
++
++fn number<T: FromStr + PartialOrd + Copy>(
++    var: &impl Fn(&str) -> Option<String>,
++    name: &str,
++    default: T,
++    min: T,
++    max: T,
++) -> T {
++    match var(name).map(|v| v.trim().parse::<T>()) {
++        None => default,
++        Some(Ok(v)) if v >= min && v <= max => v,
++        Some(_) => {
++            tracing::warn!("dubbing: {name} is not a number in range, using the default");
++            default
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn config(pairs: &[(&str, &str)]) -> Config {
++        let pairs: Vec<(String, String)> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
++        Config::from_lookup(move |name| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
++    }
++
++    #[test]
++    fn modes() {
++        assert_eq!(Mode::parse(None), Mode::Off);
++        assert_eq!(Mode::parse(Some("0")), Mode::Off);
++        assert_eq!(Mode::parse(Some(" Trace ")), Mode::Trace);
++        assert_eq!(Mode::parse(Some("dump")), Mode::Dump);
++        assert_eq!(Mode::parse(Some("on")), Mode::Dub);
++        assert_eq!(Mode::parse(Some("pt-BR")), Mode::Dub);
++    }
++
++    #[test]
++    fn defaults_and_ranges() {
++        let c = config(&[("LARP_DUB", "on"), ("LARP_DUB_MAX_STRETCH", "9"), ("LARP_DUB_WINDOW_MS", "250")]);
++        assert_eq!(c.mode, Mode::Dub);
++        assert!(!c.trace);
++        assert!(c.opus && c.xma && c.mono_speech);
++        assert_eq!(c.max_stretch, 1.25);
++        assert_eq!(c.window, Duration::from_millis(250));
++        assert_eq!(c.cache_bytes, 384 << 20);
++    }
++
++    #[test]
++    fn codecs_and_channels() {
++        let c = config(&[("LARP_DUB", "trace"), ("LARP_DUB_CODECS", "xma"), ("LARP_DUB_SPEECH_CHANNELS", "any")]);
++        assert!(c.trace && !c.opus && c.xma);
++        assert!(c.speech_channels(2));
++    }
++}
+diff --git a/crates/larp-hle/src/dub/correlate.rs b/crates/larp-hle/src/dub/correlate.rs
+new file mode 100644
+index 0000000..f0430b7
+--- /dev/null
++++ b/crates/larp-hle/src/dub/correlate.rs
+@@ -0,0 +1,141 @@
++//! Pairing the game's speech lines with decoder voices.
++//!
++//! The speech hook names a line when the game plays it, and a decoder voice
++//! starts around the same moment, but nothing in either says which is
++//! which. Lines and voices are paired in arrival order, either way round,
++//! when they start within the window of each other: a line waits for the
++//! next voice, or a voice that started first waits for the next line.
++//! Phase 0's trace shows whether this holds for the title.
++
++use std::collections::{HashMap, VecDeque};
++use std::sync::{Arc, LazyLock, Mutex};
++use std::time::{Duration, Instant};
++
++use super::VoiceId;
++
++/// A speech line's two names (`context`, `other`).
++pub type Names = Arc<(String, String)>;
++
++/// Unpaired lines or voices kept at most.
++const KEEP: usize = 64;
++
++#[derive(Default)]
++struct State {
++    lines: VecDeque<(Names, Instant)>,
++    voices: VecDeque<(VoiceId, Instant)>,
++    paired: HashMap<VoiceId, Names>,
++}
++
++static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
++
++fn state() -> std::sync::MutexGuard<'static, State> {
++    STATE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++impl State {
++    fn prune(&mut self, now: Instant, window: Duration) {
++        self.lines.retain(|(_, at)| now.duration_since(*at) <= window);
++        self.voices.retain(|(_, at)| now.duration_since(*at) <= window);
++    }
++}
++
++/// How a pair was made.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Order {
++    LineFirst,
++    VoiceFirst,
++}
++
++impl Order {
++    pub fn name(self) -> &'static str {
++        match self {
++            Self::LineFirst => "line_first",
++            Self::VoiceFirst => "voice_first",
++        }
++    }
++}
++
++/// The game played a line: pairs it with the oldest waiting voice, if any.
++pub fn line(names: Names, window: Duration) -> Option<(VoiceId, Duration)> {
++    line_at(names, window, Instant::now())
++}
++
++fn line_at(names: Names, window: Duration, now: Instant) -> Option<(VoiceId, Duration)> {
++    let mut s = state();
++    s.prune(now, window);
++    if let Some((id, at)) = s.voices.pop_front() {
++        s.paired.insert(id, names);
++        return Some((id, now.duration_since(at)));
++    }
++    if s.lines.len() >= KEEP {
++        s.lines.pop_front();
++    }
++    s.lines.push_back((names, now));
++    None
++}
++
++/// A speech-like voice started: pairs it with the oldest waiting line, if any.
++pub fn voice(id: VoiceId, window: Duration) -> Option<(Names, Duration)> {
++    voice_at(id, window, Instant::now())
++}
++
++fn voice_at(id: VoiceId, window: Duration, now: Instant) -> Option<(Names, Duration)> {
++    let mut s = state();
++    s.prune(now, window);
++    s.voices.retain(|(v, _)| *v != id);
++    if let Some((names, at)) = s.lines.pop_front() {
++        s.paired.insert(id, Arc::clone(&names));
++        return Some((names, now.duration_since(at)));
++    }
++    if s.voices.len() >= KEEP {
++        s.voices.pop_front();
++    }
++    s.voices.push_back((id, now));
++    None
++}
++
++/// The line paired with a voice.
++pub fn names(id: VoiceId) -> Option<Names> {
++    state().paired.get(&id).cloned()
++}
++
++/// The voice stopped or restarted.
++pub fn forget(id: VoiceId) {
++    let mut s = state();
++    s.paired.remove(&id);
++    s.voices.retain(|(v, _)| *v != id);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::dub::Codec;
++
++    fn names(a: &str) -> Names {
++        Arc::new((a.to_string(), "-".to_string()))
++    }
++
++    #[test]
++    fn pairs_either_way_and_expires() {
++        let w = Duration::from_millis(100);
++        let t0 = Instant::now();
++        let a = VoiceId { codec: Codec::Opus, owner: 0xA1, index: 1 };
++        let b = VoiceId { codec: Codec::Opus, owner: 0xA1, index: 2 };
++        let c = VoiceId { codec: Codec::Opus, owner: 0xA1, index: 3 };
++        // Line first.
++        assert!(line_at(names("L1"), w, t0).is_none());
++        let (n, _) = voice_at(a, w, t0 + Duration::from_millis(20)).unwrap();
++        assert_eq!(n.0, "L1");
++        assert_eq!(super::names(a).unwrap().0, "L1");
++        // Voice first.
++        assert!(voice_at(b, w, t0 + Duration::from_millis(30)).is_none());
++        assert_eq!(line_at(names("L2"), w, t0 + Duration::from_millis(50)).unwrap().0, b);
++        // Too far apart.
++        assert!(voice_at(c, w, t0 + Duration::from_millis(60)).is_none());
++        assert!(line_at(names("L3"), w, t0 + Duration::from_millis(400)).is_none());
++        forget(a);
++        forget(b);
++        forget(c);
++        assert!(super::names(a).is_none());
++    }
++}
+diff --git a/crates/larp-hle/src/dub/dump.rs b/crates/larp-hle/src/dub/dump.rs
+new file mode 100644
+index 0000000..92ccbd8
+--- /dev/null
++++ b/crates/larp-hle/src/dub/dump.rs
+@@ -0,0 +1,186 @@
++//! Phase 1: saving each spoken line's English audio for translation.
++//!
++//! A speech voice's decoded samples are kept until it stops or restarts.
++//! Then, unless it was silent, too long or already saved at least as long,
++//! a thread of its own writes `en/<id>.wav` (16-bit PCM at the voice's own
++//! rate and channels) and appends its row to `manifest.tsv`.
++//!
++//! The Portuguese file the translation system makes must keep the same
++//! timeline: `ptbr/<id>.wav` starts where `en/<id>.wav` starts, and should
++//! last no longer (the pack speeds up or cuts what is longer, `stretch`).
++
++use std::collections::HashMap;
++use std::path::Path;
++use std::sync::mpsc::{Sender, channel};
++use std::sync::{Mutex, OnceLock};
++
++use super::correlate::Names;
++use super::manifest::{self, Entry};
++use super::wav::{self, Audio};
++use super::{Pcm, VoiceId, fingerprint};
++
++/// The samples of one voice so far.
++pub struct Capture {
++    rate: u32,
++    channels: usize,
++    samples: Vec<f32>,
++    limit: usize,
++    too_long: bool,
++}
++
++impl Capture {
++    pub fn new(rate: u32, channels: usize, max_seconds: u64) -> Self {
++        Self {
++            rate,
++            channels,
++            samples: Vec::new(),
++            limit: rate as usize * channels * max_seconds as usize,
++            too_long: false,
++        }
++    }
++
++    pub fn push(&mut self, pcm: &Pcm<'_>) {
++        if self.too_long {
++            return;
++        }
++        if self.samples.len() + pcm.len() > self.limit {
++            self.too_long = true;
++            self.samples = Vec::new();
++            return;
++        }
++        self.samples.reserve(pcm.len());
++        for i in 0..pcm.len() {
++            self.samples.push(pcm.get(i));
++        }
++    }
++}
++
++struct Writer {
++    tx: Sender<(Entry, Audio)>,
++    /// Frames saved per id, this run and before.
++    saved: Mutex<HashMap<String, u64>>,
++}
++
++static WRITER: OnceLock<Writer> = OnceLock::new();
++
++/// Makes the folders, reads what earlier runs saved and starts the writer.
++pub fn start(dir: &Path) {
++    let en = dir.join("en");
++    if let Err(e) = std::fs::create_dir_all(&en) {
++        tracing::warn!("dubbing: dump folder {}: {e}", en.display());
++        return;
++    }
++    let saved: HashMap<String, u64> = manifest::read(dir).into_iter().map(|e| (e.id, e.frames)).collect();
++    let known = saved.len();
++    let (tx, rx) = channel::<(Entry, Audio)>();
++    let folder = dir.to_path_buf();
++    let spawned = std::thread::Builder::new().name("larp dub dump".into()).spawn(move || {
++        while let Ok((entry, audio)) = rx.recv() {
++            let path = folder.join("en").join(format!("{}.wav", entry.id));
++            if let Err(e) = wav::write(&path, &audio) {
++                tracing::warn!("dubbing: {}: {e}", path.display());
++                continue;
++            }
++            if let Err(e) = manifest::append(&folder, &entry) {
++                tracing::warn!("dubbing: manifest: {e}");
++            }
++            tracing::debug!(id = %entry.id, frames = entry.frames, "dubbing: line saved");
++        }
++    });
++    if let Err(e) = spawned {
++        tracing::warn!("dubbing: dump writer not started: {e}");
++        return;
++    }
++    let _ = WRITER.set(Writer { tx, saved: Mutex::new(saved) });
++    tracing::info!("dubbing: dumping English lines to {} ({known} already saved)", en.display());
++}
++
++/// What became of a finished capture, for the trace.
++pub fn finish(
++    id: VoiceId,
++    capture: Capture,
++    prints: &[u64],
++    names: Option<&Names>,
++    dump_all: bool,
++) -> &'static str {
++    let Some(writer) = WRITER.get() else {
++        return "no_writer";
++    };
++    if capture.too_long {
++        return "too_long";
++    }
++    if prints.is_empty() || capture.samples.is_empty() {
++        return "silent";
++    }
++    if names.is_none() && !dump_all {
++        return "unnamed";
++    }
++    let frames = (capture.samples.len() / capture.channels) as u64;
++    let line_id = line_id(names, prints);
++    {
++        let mut saved = writer.saved.lock().unwrap_or_else(|e| e.into_inner());
++        if saved.get(&line_id).is_some_and(|&f| f >= frames) {
++            return "known";
++        }
++        saved.insert(line_id.clone(), frames);
++    }
++    let (context, other) = names.map_or(("-", "-"), |n| (n.0.as_str(), n.1.as_str()));
++    let entry = Entry {
++        id: line_id,
++        codec: id.codec.name().into(),
++        rate: capture.rate,
++        channels: capture.channels,
++        frames,
++        context: context.into(),
++        other: other.into(),
++        prints: prints.to_vec(),
++    };
++    let audio = Audio { rate: capture.rate, channels: capture.channels, samples: capture.samples };
++    if writer.tx.send((entry, audio)).is_err() {
++        return "writer_gone";
++    }
++    "saved"
++}
++
++/// `<names>-<hash>`, or `u-<hash>` for a voice no line named: safe as a file
++/// name, and the same every run for the same line.
++pub fn line_id(names: Option<&Names>, prints: &[u64]) -> String {
++    let hash = fingerprint::combine(prints);
++    match names {
++        Some(n) => {
++            let mut stem: String = format!("{}_{}", n.0, n.1)
++                .chars()
++                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
++                .collect();
++            stem.truncate(80);
++            format!("{stem}-{hash:016x}")
++        }
++        None => format!("u-{hash:016x}"),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Arc;
++
++    #[test]
++    fn ids_are_file_names() {
++        let names: Names = Arc::new(("CONV 12/a".into(), "MICHAEL:01".into()));
++        let id = line_id(Some(&names), &[1, 2]);
++        assert!(id.starts_with("CONV_12_a_MICHAEL_01-"));
++        assert_eq!(id, line_id(Some(&names), &[1, 2]));
++        assert_ne!(id, line_id(Some(&names), &[1, 3]));
++        assert!(line_id(None, &[1]).starts_with("u-"));
++    }
++
++    #[test]
++    fn capture_stops_when_too_long() {
++        let mut c = Capture::new(10, 1, 1);
++        let mut a = [0.5f32; 6];
++        c.push(&Pcm::F32(&mut a));
++        assert_eq!(c.samples.len(), 6);
++        c.push(&Pcm::F32(&mut a));
++        assert!(c.too_long && c.samples.is_empty());
++    }
++}
+diff --git a/crates/larp-hle/src/dub/fingerprint.rs b/crates/larp-hle/src/dub/fingerprint.rs
+new file mode 100644
+index 0000000..9005c62
+--- /dev/null
++++ b/crates/larp-hle/src/dub/fingerprint.rs
+@@ -0,0 +1,57 @@
++//! Recognizing a line by its English audio.
++//!
++//! The game's assets do not change, so a line's encoded packets are the
++//! same bytes every time it plays. A line is known by the hashes of its
++//! first sounding packets: silent packets are skipped, because nearly every
++//! line starts with the same few packets of silence.
++
++/// Peak below which a decoded packet counts as silence (about -66 dBFS).
++pub const SILENCE: f32 = 1.0 / 2048.0;
++
++const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
++const PRIME: u64 = 0x0000_0100_0000_01b3;
++
++/// FNV-1a of one encoded packet.
++pub fn hash(bytes: &[u8]) -> u64 {
++    bytes.iter().fold(OFFSET, |h, &b| (h ^ u64::from(b)).wrapping_mul(PRIME))
++}
++
++/// One hash for a line's prints, used in its id.
++pub fn combine(prints: &[u64]) -> u64 {
++    prints
++        .iter()
++        .flat_map(|p| p.to_le_bytes())
++        .fold(OFFSET, |h, b| (h ^ u64::from(b)).wrapping_mul(PRIME))
++}
++
++/// `a1b2...,c3d4...`: the manifest's form.
++pub fn to_text(prints: &[u64]) -> String {
++    prints.iter().map(|p| format!("{p:016x}")).collect::<Vec<_>>().join(",")
++}
++
++pub fn from_text(text: &str) -> Option<Vec<u64>> {
++    let text = text.trim();
++    if text.is_empty() || text == "-" {
++        return Some(Vec::new());
++    }
++    text.split(',').map(|p| u64::from_str_radix(p.trim(), 16).ok()).collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn text_round_trip() {
++        let prints = vec![hash(b"abc"), hash(b""), 7];
++        assert_eq!(from_text(&to_text(&prints)), Some(prints));
++        assert_eq!(from_text("-"), Some(Vec::new()));
++        assert_eq!(from_text("zz"), None);
++    }
++
++    #[test]
++    fn hashes_differ() {
++        assert_ne!(hash(b"a"), hash(b"b"));
++        assert_ne!(combine(&[1, 2]), combine(&[2, 1]));
++    }
++}
+diff --git a/crates/larp-hle/src/dub/loader.rs b/crates/larp-hle/src/dub/loader.rs
+new file mode 100644
+index 0000000..2d7f437
+--- /dev/null
++++ b/crates/larp-hle/src/dub/loader.rs
+@@ -0,0 +1,131 @@
++//! Phase 2: Portuguese audio, read and prepared off the audio threads.
++//!
++//! A line is requested as early as possible: when the speech hook names it
++//! (every line with those names), else when its first sounding packet is
++//! recognized. A thread of its own reads the file, brings it to the
++//! English line's format ([`super::resample`]), fits it to its length
++//! ([`super::stretch`]) and applies the gain. Prepared lines are kept up to
++//! a memory budget, oldest dropped first; voices playing one keep their
++//! own reference.
++
++use std::collections::{HashMap, VecDeque};
++use std::sync::mpsc::{Sender, channel};
++use std::sync::{Arc, LazyLock, Mutex, OnceLock};
++
++use super::config::Config;
++use super::pack::{Entry, Pack};
++use super::stretch::{self, Fit};
++use super::{resample, wav};
++
++pub enum Load {
++    Ready(Arc<Vec<f32>>),
++    Loading,
++    Failed,
++}
++
++enum Slot {
++    Loading,
++    Ready(Arc<Vec<f32>>),
++    Failed,
++}
++
++#[derive(Default)]
++struct Cache {
++    slots: HashMap<u32, Slot>,
++    /// Ready lines, oldest first.
++    order: VecDeque<u32>,
++    bytes: usize,
++}
++
++static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
++static TX: OnceLock<Sender<u32>> = OnceLock::new();
++
++fn cache() -> std::sync::MutexGuard<'static, Cache> {
++    CACHE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Starts the loader for this pack.
++pub fn start(pack: &'static Pack, config: &'static Config) {
++    let (tx, rx) = channel::<u32>();
++    if TX.set(tx).is_err() {
++        return;
++    }
++    let spawned = std::thread::Builder::new().name("larp dub loader".into()).spawn(move || {
++        while let Ok(index) = rx.recv() {
++            let entry = pack.entry(index);
++            let prepared = prepare(entry, config);
++            let mut c = cache();
++            match prepared {
++                Ok(samples) => {
++                    c.bytes += samples.len() * 4;
++                    c.slots.insert(index, Slot::Ready(Arc::new(samples)));
++                    c.order.push_back(index);
++                    while c.bytes > config.cache_bytes && c.order.len() > 1 {
++                        let Some(old) = c.order.pop_front() else { break };
++                        if let Some(Slot::Ready(a)) = c.slots.remove(&old) {
++                            c.bytes = c.bytes.saturating_sub(a.len() * 4);
++                        }
++                    }
++                }
++                Err(e) => {
++                    tracing::warn!(id = %entry.id, "dubbing: line not loaded: {e}");
++                    c.slots.insert(index, Slot::Failed);
++                }
++            }
++        }
++    });
++    if let Err(e) = spawned {
++        tracing::warn!("dubbing: loader not started: {e}");
++    }
++}
++
++/// Asks for a line, unless it is loaded or on its way.
++pub fn request(index: u32) {
++    let Some(tx) = TX.get() else { return };
++    let mut c = cache();
++    if c.slots.contains_key(&index) {
++        return;
++    }
++    c.slots.insert(index, Slot::Loading);
++    drop(c);
++    let _ = tx.send(index);
++}
++
++pub fn get(index: u32) -> Load {
++    // The guard ends with this statement: `request` takes the lock again.
++    let found = match cache().slots.get(&index) {
++        Some(Slot::Ready(a)) => Some(Load::Ready(Arc::clone(a))),
++        Some(Slot::Failed) => Some(Load::Failed),
++        Some(Slot::Loading) => Some(Load::Loading),
++        None => None,
++    };
++    found.unwrap_or_else(|| {
++        request(index);
++        Load::Loading
++    })
++}
++
++/// The line as the voice will need it: its rate, its channels, its length.
++fn prepare(entry: &Entry, config: &Config) -> Result<Vec<f32>, String> {
++    let audio = wav::read(&entry.path)?;
++    let source_seconds = audio.frames() as f64 / f64::from(audio.rate);
++    let samples = resample::convert(&audio, entry.rate, entry.channels);
++    let (mut samples, how) =
++        stretch::fit(samples, entry.channels, entry.rate, entry.frames as usize, config.max_stretch);
++    if config.gain != 1.0 {
++        for s in &mut samples {
++            *s = (*s * config.gain).clamp(-1.0, 1.0);
++        }
++    }
++    let english_seconds = entry.frames as f64 / f64::from(entry.rate);
++    match how {
++        Fit::StretchedAndCut(_) | Fit::Cut => tracing::warn!(
++            id = %entry.id,
++            portuguese_s = format_args!("{source_seconds:.2}"),
++            english_s = format_args!("{english_seconds:.2}"),
++            "dubbing: line too long for its English timing, its end is cut"
++        ),
++        _ => tracing::debug!(id = %entry.id, fit = ?how, "dubbing: line loaded"),
++    }
++    Ok(samples)
++}
+diff --git a/crates/larp-hle/src/dub/manifest.rs b/crates/larp-hle/src/dub/manifest.rs
+new file mode 100644
+index 0000000..9304d3f
+--- /dev/null
++++ b/crates/larp-hle/src/dub/manifest.rs
+@@ -0,0 +1,161 @@
++//! `manifest.tsv`: one row per spoken line the dump saved, which the
++//! translation system reads and the pack loads.
++//!
++//! ```text
++//! id  codec  rate  channels  frames  context  other  prints
++//! ```
++//!
++//! `frames` is the English line's length at `rate`; the Portuguese file
++//! `ptbr/<id>.wav` is fitted to it. `context` and `other` are the two names
++//! of the game's speech line (`-` when the voice had none). `prints` are the
++//! hashes of its first sounding packets ([`super::fingerprint`]). Rows are
++//! only appended: when an id appears more than once, its longest row wins
++//! (a line cut short by the game is saved again when heard whole).
++
++use std::io::Write as _;
++use std::path::Path;
++
++use super::fingerprint;
++
++pub const FILE: &str = "manifest.tsv";
++pub const HEADER: &str = "id\tcodec\trate\tchannels\tframes\tcontext\tother\tprints";
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct Entry {
++    pub id: String,
++    pub codec: String,
++    pub rate: u32,
++    pub channels: usize,
++    pub frames: u64,
++    pub context: String,
++    pub other: String,
++    pub prints: Vec<u64>,
++}
++
++impl Entry {
++    pub fn line(&self) -> String {
++        format!(
++            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
++            clean(&self.id),
++            clean(&self.codec),
++            self.rate,
++            self.channels,
++            self.frames,
++            clean(&self.context),
++            clean(&self.other),
++            fingerprint::to_text(&self.prints),
++        )
++    }
++
++    fn parse(line: &str) -> Option<Self> {
++        let f: Vec<&str> = line.split('\t').collect();
++        if f.len() < 8 {
++            return None;
++        }
++        Some(Self {
++            id: f[0].trim().to_string(),
++            codec: f[1].trim().to_string(),
++            rate: f[2].trim().parse::<u32>().ok().filter(|&r| r > 0)?,
++            channels: f[3].trim().parse::<usize>().ok().filter(|&c| c > 0 && c <= 8)?,
++            frames: f[4].trim().parse::<u64>().ok()?,
++            context: f[5].trim().to_string(),
++            other: f[6].trim().to_string(),
++            prints: fingerprint::from_text(f[7])?,
++        })
++        .filter(|e| !e.id.is_empty())
++    }
++}
++
++/// A field without the separators; `-` for empty.
++pub fn clean(text: &str) -> String {
++    let text: String = text.chars().map(|c| if c == '\t' || c.is_control() { ' ' } else { c }).collect();
++    let text = text.trim();
++    if text.is_empty() { "-".into() } else { text.into() }
++}
++
++/// The rows, longest per id, in first-seen order.
++pub fn parse(text: &str) -> Vec<Entry> {
++    let mut out: Vec<Entry> = Vec::new();
++    let mut at = std::collections::HashMap::new();
++    for line in text.lines() {
++        let line = line.trim_end_matches('\r');
++        if line.trim().is_empty() || line.starts_with('#') || line == HEADER {
++            continue;
++        }
++        let Some(entry) = Entry::parse(line) else {
++            tracing::warn!(line, "dubbing: manifest row not understood, skipped");
++            continue;
++        };
++        match at.get(&entry.id) {
++            Some(&i) => {
++                let old: &mut Entry = &mut out[i];
++                if entry.frames > old.frames {
++                    *old = entry;
++                }
++            }
++            None => {
++                at.insert(entry.id.clone(), out.len());
++                out.push(entry);
++            }
++        }
++    }
++    out
++}
++
++/// The folder's manifest; empty when there is none.
++pub fn read(dir: &Path) -> Vec<Entry> {
++    match std::fs::read_to_string(dir.join(FILE)) {
++        Ok(text) => parse(&text),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
++        Err(e) => {
++            tracing::warn!("dubbing: {}: {e}", dir.join(FILE).display());
++            Vec::new()
++        }
++    }
++}
++
++pub fn append(dir: &Path, entry: &Entry) -> std::io::Result<()> {
++    let path = dir.join(FILE);
++    let new = !path.exists();
++    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
++    if new {
++        writeln!(file, "{HEADER}")?;
++    }
++    writeln!(file, "{}", entry.line())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn entry(id: &str, frames: u64) -> Entry {
++        Entry {
++            id: id.into(),
++            codec: "opus".into(),
++            rate: 48_000,
++            channels: 1,
++            frames,
++            context: "CONV\tA".into(),
++            other: String::new(),
++            prints: vec![1, 0xabc],
++        }
++    }
++
++    #[test]
++    fn round_trip_and_longest_wins() {
++        let text = format!("{HEADER}\n{}\n{}\n{}\n", entry("a", 10).line(), entry("b", 5).line(), entry("a", 20).line());
++        let rows = parse(&text);
++        assert_eq!(rows.len(), 2);
++        assert_eq!(rows[0].id, "a");
++        assert_eq!(rows[0].frames, 20);
++        assert_eq!(rows[0].context, "CONV A");
++        assert_eq!(rows[0].other, "-");
++        assert_eq!(rows[0].prints, vec![1, 0xabc]);
++        assert_eq!(rows[1].frames, 5);
++    }
++
++    #[test]
++    fn bad_rows_are_skipped() {
++        assert!(parse("x\t1\n# comment\n").is_empty());
++    }
++}
+diff --git a/crates/larp-hle/src/dub/mod.rs b/crates/larp-hle/src/dub/mod.rs
+new file mode 100644
+index 0000000..af041d9
+--- /dev/null
++++ b/crates/larp-hle/src/dub/mod.rs
+@@ -0,0 +1,406 @@
++//! Portuguese (PT-BR) dubbing: the game's English speech replaced, as it
++//! is decoded, by Portuguese audio made elsewhere.
++//!
++//! Every voice the game decodes (Opus through `xapu`, [`crate::modules::apu`];
++//! XMA through the audio coprocessor, [`crate::modules::audio`]) passes its
++//! decoded packets through [`voice_packet`], and the speech hook in
++//! `apps/larp` (`dub.rs`) names each line the game plays ([`speech_line`]).
++//! `LARP_DUB` picks what is done with them ([`config`]):
++//!
++//! * `trace` (phase 0): a log of lines and voices, to check how they pair ([`trace`], [`correlate`]);
++//! * `dump` (phase 1): each line's English audio and `manifest.tsv`, for translation ([`dump`], [`manifest`]);
++//! * `on` (phases 2-3): the Portuguese line in place of the English one
++//!   ([`pack`], [`loader`], [`substitute`]), fitted to its timing ([`resample`], [`stretch`]).
++//!
++//! Lines are recognized by their audio ([`fingerprint`]), so a voice the
++//! hook did not name is still dubbed; the names only order candidates and
++//! start loading early. Off, the decoders pay one atomic load per packet.
++//! See `docs/dubbing.md`.
++
++mod config;
++mod correlate;
++mod dump;
++mod fingerprint;
++mod loader;
++mod manifest;
++mod pack;
++mod resample;
++mod stretch;
++mod substitute;
++mod trace;
++mod wav;
++
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::Instant;
++
++pub use config::Mode;
++use config::Config;
++use pack::Pack;
++use trace::Event;
++
++/// Which decoder a voice belongs to.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub enum Codec {
++    Opus,
++    Xma,
++}
++
++impl Codec {
++    pub fn name(self) -> &'static str {
++        match self {
++            Self::Opus => "opus",
++            Self::Xma => "xma",
++        }
++    }
++}
++
++/// A decoder voice: an Opus connection's stream, or an XMA context.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub struct VoiceId {
++    pub codec: Codec,
++    /// The Opus connection, or the XMA context's address.
++    pub owner: usize,
++    pub index: u32,
++}
++
++impl VoiceId {
++    pub fn opus(connection: usize, stream: u32) -> Self {
++        Self { codec: Codec::Opus, owner: connection, index: stream }
++    }
++
++    pub fn xma(context: usize) -> Self {
++        Self { codec: Codec::Xma, owner: context, index: 0 }
++    }
++}
++
++/// One packet's decoded samples, interleaved, in the decoder's own buffer.
++pub enum Pcm<'a> {
++    F32(&'a mut [f32]),
++    I16(&'a mut [i16]),
++}
++
++impl Pcm<'_> {
++    pub fn len(&self) -> usize {
++        match self {
++            Self::F32(s) => s.len(),
++            Self::I16(s) => s.len(),
++        }
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.len() == 0
++    }
++
++    fn get(&self, i: usize) -> f32 {
++        match self {
++            Self::F32(s) => s[i],
++            Self::I16(s) => f32::from(s[i]) / 32768.0,
++        }
++    }
++
++    fn set(&mut self, i: usize, value: f32) {
++        match self {
++            Self::F32(s) => s[i] = value,
++            Self::I16(s) => s[i] = wav::to_i16(value),
++        }
++    }
++
++    fn silence(&mut self) {
++        match self {
++            Self::F32(s) => s.fill(0.0),
++            Self::I16(s) => s.fill(0),
++        }
++    }
++
++    fn peak(&self) -> f32 {
++        match self {
++            Self::F32(s) => s.iter().fold(0.0f32, |p, v| p.max(v.abs())),
++            Self::I16(s) => s.iter().fold(0u16, |p, v| p.max(v.unsigned_abs())) as f32 / 32768.0,
++        }
++    }
++}
++
++/// A voice since it last started.
++pub(crate) struct Voice {
++    started: Instant,
++    rate: u32,
++    channels: usize,
++    /// Frames decoded before the current packet.
++    position: u64,
++    packets: u64,
++    peak: f32,
++    /// Hashes of the first sounding packets.
++    prints: Vec<u64>,
++    capture: Option<dump::Capture>,
++    sub: substitute::State,
++}
++
++impl Voice {
++    fn new(rate: u32, channels: usize) -> Self {
++        Self {
++            started: Instant::now(),
++            rate,
++            channels,
++            position: 0,
++            packets: 0,
++            peak: 0.0,
++            prints: Vec::new(),
++            capture: None,
++            sub: substitute::State::default(),
++        }
++    }
++}
++
++struct Runtime {
++    config: Config,
++    pack: Option<Pack>,
++    voices: Mutex<HashMap<VoiceId, Voice>>,
++}
++
++static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
++
++fn runtime() -> Option<&'static Runtime> {
++    RUNTIME.get_or_init(build).as_ref()
++}
++
++fn build() -> Option<Runtime> {
++    let config = Config::from_env();
++    if config.mode == Mode::Off {
++        return None;
++    }
++    if config.trace {
++        trace::start(&config.dir);
++    }
++    let pack = match config.mode {
++        Mode::Dub => match Pack::load(&config.dir) {
++            Ok(pack) => Some(pack),
++            Err(e) => {
++                tracing::warn!("dubbing: no Portuguese lines, the game stays in English: {e}");
++                None
++            }
++        },
++        _ => None,
++    };
++    if config.mode == Mode::Dump {
++        dump::start(&config.dir);
++    }
++    Some(Runtime { config, pack, voices: Mutex::new(HashMap::new()) })
++}
++
++/// Whether dubbing is on in any mode. The decoders check this first.
++pub fn active() -> bool {
++    runtime().is_some()
++}
++
++/// The mode, for the hook and the log.
++pub fn mode() -> Mode {
++    runtime().map_or(Mode::Off, |rt| rt.config.mode)
++}
++
++/// Reads the settings, loads the pack and starts the helper threads; call
++/// before the title runs. Later calls do nothing.
++pub fn init() {
++    let Some(rt) = runtime() else {
++        tracing::debug!("dubbing: off (LARP_DUB)");
++        return;
++    };
++    if let Some(pack) = &rt.pack {
++        loader::start(pack, &rt.config);
++    }
++    tracing::info!(
++        mode = rt.config.mode.name(),
++        dir = %rt.config.dir.display(),
++        lines = rt.pack.as_ref().map_or(0, Pack::lines),
++        "dubbing: on"
++    );
++}
++
++fn voices(rt: &Runtime) -> std::sync::MutexGuard<'_, HashMap<VoiceId, Voice>> {
++    rt.voices.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// The game played a speech line (the hook, on a game thread).
++pub fn speech_line(context: &str, other: &str) {
++    let Some(rt) = runtime() else { return };
++    let names: correlate::Names = Arc::new((manifest::clean(context), manifest::clean(other)));
++    if trace::enabled() {
++        Event::new("line").str("context", &names.0).str("other", &names.1).send();
++    }
++    if let Some(pack) = &rt.pack {
++        // Every variation of the line: one of them is about to start.
++        for &i in pack.named(&names).iter().take(16) {
++            loader::request(i);
++        }
++    }
++    if let Some((id, delay)) = correlate::line(Arc::clone(&names), rt.config.window)
++        && trace::enabled()
++    {
++        matched(id, &names, delay, correlate::Order::VoiceFirst);
++    }
++}
++
++fn matched(id: VoiceId, names: &correlate::Names, delay: std::time::Duration, order: correlate::Order) {
++    Event::new("match")
++        .str("codec", id.codec.name())
++        .num("owner", id.owner)
++        .num("index", id.index)
++        .str("context", &names.0)
++        .str("other", &names.1)
++        .float("delay_ms", delay.as_secs_f64() * 1000.0)
++        .str("order", order.name())
++        .send();
++}
++
++/// A voice starts a new sound: Opus activate or reset, XMA enable.
++pub fn voice_start(id: VoiceId) {
++    let Some(rt) = runtime() else { return };
++    if !rt.config.codec(id.codec) {
++        return;
++    }
++    let old = voices(rt).insert(id, Voice::new(0, 0));
++    if let Some(old) = old {
++        finish(rt, id, old);
++    }
++    if trace::enabled() {
++        Event::new("start").str("codec", id.codec.name()).num("owner", id.owner).num("index", id.index).send();
++    }
++}
++
++/// A voice stops: Opus deactivate, XMA disable.
++pub fn voice_end(id: VoiceId) {
++    let Some(rt) = runtime() else { return };
++    let old = voices(rt).remove(&id);
++    if let Some(old) = old {
++        finish(rt, id, old);
++    }
++}
++
++/// Every voice of an Opus connection that is going away.
++pub fn owner_gone(codec: Codec, owner: usize) {
++    let Some(rt) = runtime() else { return };
++    let gone: Vec<(VoiceId, Voice)> = {
++        let mut v = voices(rt);
++        let ids: Vec<VoiceId> = v.keys().filter(|k| k.codec == codec && k.owner == owner).copied().collect();
++        ids.into_iter().filter_map(|id| v.remove(&id).map(|voice| (id, voice))).collect()
++    };
++    for (id, voice) in gone {
++        finish(rt, id, voice);
++    }
++}
++
++fn finish(rt: &Runtime, id: VoiceId, mut voice: Voice) {
++    let names = correlate::names(id);
++    let outcome = match voice.capture.take() {
++        Some(capture) => dump::finish(id, capture, &voice.prints, names.as_ref(), rt.config.dump_all),
++        None => voice.sub.name(),
++    };
++    correlate::forget(id);
++    if trace::enabled() && voice.packets > 0 {
++        let mut e = Event::new("end")
++            .str("codec", id.codec.name())
++            .num("owner", id.owner)
++            .num("index", id.index)
++            .num("packets", voice.packets)
++            .num("frames", voice.position)
++            .float("ms", voice.started.elapsed().as_secs_f64() * 1000.0)
++            .float("peak", f64::from(voice.peak))
++            .num("prints", voice.prints.len())
++            .str("outcome", outcome);
++        if let Some(n) = &names {
++            e = e.str("context", &n.0).str("other", &n.1);
++        }
++        e.send();
++    }
++}
++
++/// One decoded packet of a voice, before the game gets it. `packet` is the
++/// encoded bytes it came from, `pcm` the samples the decoder is about to
++/// hand over (interleaved, `channels` per frame, at `rate`), which dubbing
++/// may overwrite.
++pub fn voice_packet(id: VoiceId, packet: &[u8], rate: u32, channels: usize, mut pcm: Pcm<'_>) {
++    let Some(rt) = runtime() else { return };
++    if channels == 0 || pcm.len() < channels || !rt.config.codec(id.codec) {
++        return;
++    }
++    let frames = (pcm.len() / channels) as u64;
++    let peak = pcm.peak();
++    let sounding = peak >= fingerprint::SILENCE;
++    let config = &rt.config;
++    let mut voices = voices(rt);
++    let voice = voices.entry(id).or_insert_with(|| Voice::new(rate, channels));
++    if voice.packets == 0 {
++        voice.rate = rate;
++        voice.channels = channels;
++        if config.speech_channels(channels)
++            && let Some((names, delay)) = correlate::voice(id, config.window)
++            && trace::enabled()
++        {
++            matched(id, &names, delay, correlate::Order::LineFirst);
++        }
++        if trace::enabled() {
++            Event::new("first")
++                .str("codec", id.codec.name())
++                .num("owner", id.owner)
++                .num("index", id.index)
++                .num("rate", rate)
++                .num("channels", channels)
++                .num("bytes", packet.len())
++                .num("frames", frames)
++                .send();
++        }
++    } else if voice.rate != rate || voice.channels != channels {
++        // Not the same sound any more: a restart nobody announced.
++        voice.sub = substitute::State::English;
++    }
++    let hash = if sounding && voice.prints.len() < config.prints {
++        let h = fingerprint::hash(packet);
++        voice.prints.push(h);
++        Some(h)
++    } else {
++        None
++    };
++    if sounding && voice.prints.len() == 1 && hash.is_some() && trace::enabled() {
++        Event::new("onset")
++            .str("codec", id.codec.name())
++            .num("owner", id.owner)
++            .num("index", id.index)
++            .float("ms", voice.started.elapsed().as_secs_f64() * 1000.0)
++            .num("frames", voice.position)
++            .send();
++    }
++    match config.mode {
++        Mode::Dump if config.speech_channels(channels) => {
++            let max = config.max_capture.as_secs();
++            voice.capture.get_or_insert_with(|| dump::Capture::new(rate, channels, max)).push(&pcm);
++        }
++        Mode::Dub => {
++            if let Some(pack) = &rt.pack {
++                substitute::apply(voice, id, hash, &mut pcm, pack, config);
++            }
++        }
++        _ => {}
++    }
++    voice.position += frames;
++    voice.packets += 1;
++    voice.peak = voice.peak.max(peak);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn pcm_views() {
++        let mut f = [0.25f32, -0.5];
++        let p = Pcm::F32(&mut f);
++        assert_eq!(p.len(), 2);
++        assert_eq!(p.peak(), 0.5);
++        let mut i = [0i16, -16384];
++        let mut p = Pcm::I16(&mut i);
++        assert_eq!(p.peak(), 0.5);
++        p.set(0, 1.0);
++        p.silence();
++        assert_eq!(i, [0, 0]);
++    }
++}
+diff --git a/crates/larp-hle/src/dub/pack.rs b/crates/larp-hle/src/dub/pack.rs
+new file mode 100644
+index 0000000..43e78a0
+--- /dev/null
++++ b/crates/larp-hle/src/dub/pack.rs
+@@ -0,0 +1,140 @@
++//! Phase 2: the Portuguese pack, the manifest's rows that have a
++//! `ptbr/<id>.wav`, indexed by their first print and by their line names.
++
++use std::collections::{HashMap, HashSet};
++use std::path::{Path, PathBuf};
++
++use super::correlate::Names;
++use super::manifest;
++
++pub struct Entry {
++    pub id: String,
++    pub rate: u32,
++    pub channels: usize,
++    pub frames: u64,
++    pub context: String,
++    pub other: String,
++    pub prints: Vec<u64>,
++    pub path: PathBuf,
++}
++
++impl Entry {
++    pub fn named(&self, names: &Names) -> bool {
++        self.context == names.0 && self.other == names.1
++    }
++
++    /// Whether this line's print number `at` is `hash`; a line with fewer
++    /// prints than that does not rule itself out.
++    pub fn print_fits(&self, at: usize, hash: u64) -> bool {
++        self.prints.get(at).is_none_or(|&p| p == hash)
++    }
++}
++
++pub struct Pack {
++    entries: Vec<Entry>,
++    by_first: HashMap<u64, Vec<u32>>,
++    by_names: HashMap<(String, String), Vec<u32>>,
++}
++
++pub const FOLDER: &str = "ptbr";
++
++impl Pack {
++    pub fn load(dir: &Path) -> Result<Self, String> {
++        let rows = manifest::read(dir);
++        if rows.is_empty() {
++            return Err(format!("no rows in {}", dir.join(manifest::FILE).display()));
++        }
++        let folder = dir.join(FOLDER);
++        let files: HashSet<String> = std::fs::read_dir(&folder)
++            .map_err(|e| format!("{}: {e}", folder.display()))?
++            .filter_map(|f| f.ok())
++            .filter_map(|f| {
++                let path = f.path();
++                let wav = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav"));
++                wav.then(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())).flatten()
++            })
++            .collect();
++        let entries: Vec<Entry> = rows
++            .into_iter()
++            .filter(|r| files.contains(&r.id) && !r.prints.is_empty())
++            .map(|r| Entry {
++                path: folder.join(format!("{}.wav", r.id)),
++                id: r.id,
++                rate: r.rate,
++                channels: r.channels,
++                frames: r.frames,
++                context: r.context,
++                other: r.other,
++                prints: r.prints,
++            })
++            .collect();
++        if entries.is_empty() {
++            return Err(format!("none of the manifest's lines has a file in {}", folder.display()));
++        }
++        Ok(Self::new(entries))
++    }
++
++    pub fn new(entries: Vec<Entry>) -> Self {
++        let mut by_first: HashMap<u64, Vec<u32>> = HashMap::new();
++        let mut by_names: HashMap<(String, String), Vec<u32>> = HashMap::new();
++        for (i, e) in entries.iter().enumerate() {
++            if let Some(&first) = e.prints.first() {
++                by_first.entry(first).or_default().push(i as u32);
++            }
++            if e.context != "-" || e.other != "-" {
++                by_names.entry((e.context.clone(), e.other.clone())).or_default().push(i as u32);
++            }
++        }
++        Self { entries, by_first, by_names }
++    }
++
++    pub fn lines(&self) -> usize {
++        self.entries.len()
++    }
++
++    pub fn entry(&self, index: u32) -> &Entry {
++        &self.entries[index as usize]
++    }
++
++    /// Lines whose first sounding packet hashes to `hash`.
++    pub fn first(&self, hash: u64) -> &[u32] {
++        self.by_first.get(&hash).map_or(&[], Vec::as_slice)
++    }
++
++    /// Lines with these names (every variation of a line shares them).
++    pub fn named(&self, names: &Names) -> &[u32] {
++        self.by_names.get(&(names.0.clone(), names.1.clone())).map_or(&[], Vec::as_slice)
++    }
++}
++
++#[cfg(test)]
++pub(crate) fn test_entry(id: &str, prints: &[u64], frames: u64) -> Entry {
++    Entry {
++        id: id.into(),
++        rate: 48_000,
++        channels: 1,
++        frames,
++        context: "C".into(),
++        other: id.into(),
++        prints: prints.to_vec(),
++        path: PathBuf::from(format!("{id}.wav")),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Arc;
++
++    #[test]
++    fn indexes() {
++        let pack = Pack::new(vec![test_entry("a", &[1, 2], 10), test_entry("b", &[1, 3], 10), test_entry("c", &[9], 10)]);
++        assert_eq!(pack.first(1), &[0, 1]);
++        assert_eq!(pack.first(5), &[] as &[u32]);
++        let names: Names = Arc::new(("C".into(), "b".into()));
++        assert_eq!(pack.named(&names), &[1]);
++        assert!(pack.entry(0).print_fits(1, 2));
++        assert!(!pack.entry(1).print_fits(1, 2));
++        assert!(pack.entry(2).print_fits(5, 2));
++    }
++}
+diff --git a/crates/larp-hle/src/dub/resample.rs b/crates/larp-hle/src/dub/resample.rs
+new file mode 100644
+index 0000000..8d69d27
+--- /dev/null
++++ b/crates/larp-hle/src/dub/resample.rs
+@@ -0,0 +1,116 @@
++//! Phase 3: bringing a Portuguese file to its English line's format, the
++//! channel count and the rate the game's voice decodes at.
++
++use super::wav::Audio;
++
++/// Interleaved samples at `rate` with `channels`.
++pub fn convert(audio: &Audio, rate: u32, channels: usize) -> Vec<f32> {
++    let mixed = remix(&audio.samples, audio.channels, channels);
++    if audio.rate == rate {
++        mixed
++    } else {
++        resample(&mixed, channels, audio.rate, rate)
++    }
++}
++
++/// Mono is copied to every channel; to mono, channels are averaged;
++/// otherwise the first channels are kept.
++pub fn remix(samples: &[f32], from: usize, to: usize) -> Vec<f32> {
++    if from == to || from == 0 || to == 0 {
++        return samples.to_vec();
++    }
++    let frames = samples.len() / from;
++    let mut out = Vec::with_capacity(frames * to);
++    for frame in samples.chunks_exact(from) {
++        if to == 1 {
++            out.push(frame.iter().sum::<f32>() / from as f32);
++        } else {
++            for c in 0..to {
++                out.push(frame[c.min(from - 1)]);
++            }
++        }
++    }
++    out
++}
++
++/// Catmull-Rom interpolation. Going down by more than half, each output
++/// sample first averages the input it spans, against aliasing.
++pub fn resample(samples: &[f32], channels: usize, from: u32, to: u32) -> Vec<f32> {
++    let channels = channels.max(1);
++    let frames = samples.len() / channels;
++    if frames == 0 || from == 0 || to == 0 {
++        return Vec::new();
++    }
++    let step = f64::from(from) / f64::from(to);
++    let smoothed;
++    let source = if step > 1.5 {
++        smoothed = box_filter(samples, channels, step.round() as usize);
++        &smoothed[..]
++    } else {
++        samples
++    };
++    let out_frames = ((frames as u64 * u64::from(to) + u64::from(from) / 2) / u64::from(from)) as usize;
++    let at = |i: isize, c: usize| source[(i.clamp(0, frames as isize - 1) as usize) * channels + c];
++    let mut out = Vec::with_capacity(out_frames * channels);
++    for o in 0..out_frames {
++        let x = o as f64 * step;
++        let i = x.floor() as isize;
++        let t = (x - i as f64) as f32;
++        for c in 0..channels {
++            let (p0, p1, p2, p3) = (at(i - 1, c), at(i, c), at(i + 1, c), at(i + 2, c));
++            let y = p1
++                + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)));
++            out.push(y.clamp(-1.0, 1.0));
++        }
++    }
++    out
++}
++
++fn box_filter(samples: &[f32], channels: usize, width: usize) -> Vec<f32> {
++    let frames = samples.len() / channels;
++    let width = width.max(1);
++    let mut out = vec![0.0; frames * channels];
++    for c in 0..channels {
++        let mut sum = 0.0f32;
++        for f in 0..frames {
++            sum += samples[f * channels + c];
++            if f >= width {
++                sum -= samples[(f - width) * channels + c];
++            }
++            out[f * channels + c] = sum / width.min(f + 1) as f32;
++        }
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn remixes() {
++        assert_eq!(remix(&[0.2, 0.4], 1, 2), vec![0.2, 0.2, 0.4, 0.4]);
++        let mono = remix(&[0.2, 0.4, 1.0, 0.0], 2, 1);
++        assert_eq!(mono.len(), 2);
++        assert!((mono[0] - 0.3).abs() < 1e-6 && (mono[1] - 0.5).abs() < 1e-6);
++    }
++
++    #[test]
++    fn rates() {
++        let one_second: Vec<f32> = (0..44_100).map(|i| ((i as f32) * 0.01).sin() * 0.5).collect();
++        let out = resample(&one_second, 1, 44_100, 48_000);
++        assert_eq!(out.len(), 48_000);
++        let down = resample(&one_second, 1, 48_000, 24_000);
++        assert_eq!(down.len(), 22_050);
++        // A constant stays constant.
++        let flat = resample(&[0.25; 100], 1, 32_000, 48_000);
++        assert!(flat.iter().all(|&s| (s - 0.25).abs() < 1e-6));
++    }
++
++    #[test]
++    fn converts_format() {
++        let audio = Audio { rate: 24_000, channels: 2, samples: vec![0.5; 2 * 240] };
++        let out = convert(&audio, 48_000, 1);
++        assert_eq!(out.len(), 480);
++    }
++}
+diff --git a/crates/larp-hle/src/dub/stretch.rs b/crates/larp-hle/src/dub/stretch.rs
+new file mode 100644
+index 0000000..607d473
+--- /dev/null
++++ b/crates/larp-hle/src/dub/stretch.rs
+@@ -0,0 +1,185 @@
++//! Phase 3: fitting a Portuguese line into its English line's length.
++//!
++//! The game decides how long a voice plays: it stops feeding packets when
++//! the English line ends, and lip movement and subtitles follow that
++//! timeline. A Portuguese line that runs longer is sped up without
++//! changing its pitch (WSOLA: overlap-add of 20 ms windows, each placed
++//! where it best continues the previous one), at most by the configured
++//! ratio; whatever still runs over is cut with a short fade. A shorter line
++//! is padded with silence.
++
++use std::f32::consts::PI;
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum Fit {
++    Exact,
++    Padded,
++    /// Sped up by this ratio.
++    Stretched(f64),
++    /// Sped up by the most allowed, then cut.
++    StretchedAndCut(f64),
++    /// Cut without stretching (barely longer, or stretching off).
++    Cut,
++}
++
++/// Makes `samples` exactly `target` frames long.
++pub fn fit(samples: Vec<f32>, channels: usize, rate: u32, target: usize, max_ratio: f64) -> (Vec<f32>, Fit) {
++    let ch = channels.max(1);
++    let frames = samples.len() / ch;
++    let (mut out, how) = if frames <= target {
++        let how = if frames == target { Fit::Exact } else { Fit::Padded };
++        (samples, how)
++    } else {
++        let ratio = frames as f64 / target.max(1) as f64;
++        if ratio <= 1.01 || max_ratio <= 1.0 {
++            (samples, Fit::Cut)
++        } else if ratio <= max_ratio {
++            (wsola(&samples, ch, rate, ratio), Fit::Stretched(ratio))
++        } else {
++            (wsola(&samples, ch, rate, max_ratio), Fit::StretchedAndCut(max_ratio))
++        }
++    };
++    if out.len() / ch > target {
++        cut_with_fade(&mut out, ch, rate, target);
++    }
++    out.resize(target * ch, 0.0);
++    (out, how)
++}
++
++fn cut_with_fade(samples: &mut Vec<f32>, channels: usize, rate: u32, target: usize) {
++    samples.truncate(target * channels);
++    let fade = (rate as usize * 30 / 1000).min(target).max(1);
++    for f in target - fade..target {
++        let gain = (target - f) as f32 / fade as f32;
++        for c in 0..channels {
++            samples[f * channels + c] *= gain;
++        }
++    }
++}
++
++/// Plays `samples` `ratio` times faster at the same pitch.
++pub fn wsola(samples: &[f32], channels: usize, rate: u32, ratio: f64) -> Vec<f32> {
++    let ch = channels.max(1);
++    let frames = samples.len() / ch;
++    let n = ((rate as usize * 20 / 1000) & !1).max(64);
++    let hs = n / 2;
++    let ha = hs as f64 * ratio;
++    let delta = n / 4;
++    if frames < 2 * n || ratio.is_nan() || ratio <= 0.0 || (ratio - 1.0).abs() < 1e-6 {
++        return samples.to_vec();
++    }
++    let mono: Vec<f32> = samples.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
++    let window: Vec<f32> = (0..n).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / n as f32).cos()).collect();
++    let mut out = vec![0.0f32; ((frames as f64 / ratio) as usize + 2 * n) * ch];
++    let (mut k, mut prev, mut last_out) = (0usize, 0usize, 0usize);
++    loop {
++        let nominal = (k as f64 * ha).round() as usize;
++        if nominal + n > frames {
++            break;
++        }
++        let pos = if k == 0 { 0 } else { best_offset(&mono, prev + hs, nominal, delta, hs, frames - n) };
++        let o = k * hs;
++        if (o + n) * ch > out.len() {
++            out.resize((o + n) * ch, 0.0);
++        }
++        for i in 0..n {
++            // The first window opens at full gain: nothing overlaps its first half.
++            let w = if k == 0 && i < hs { 1.0 } else { window[i] };
++            for c in 0..ch {
++                out[(o + i) * ch + c] += w * samples[(pos + i) * ch + c];
++            }
++        }
++        prev = pos;
++        last_out = o;
++        k += 1;
++    }
++    // Nothing overlaps the last window's second half: take it unwindowed,
++    // then the input that no window reached.
++    for i in hs..n {
++        for c in 0..ch {
++            out[(last_out + i) * ch + c] = samples[(prev + i) * ch + c];
++        }
++    }
++    out.truncate((last_out + n) * ch);
++    out.extend_from_slice(&samples[(prev + n) * ch..]);
++    out
++}
++
++/// The start near `nominal` whose first `len` samples best match those at
++/// `natural` (where the previous window's signal would continue).
++fn best_offset(mono: &[f32], natural: usize, nominal: usize, delta: usize, len: usize, max_pos: usize) -> usize {
++    let lo = nominal.saturating_sub(delta).min(max_pos);
++    let hi = (nominal + delta).min(max_pos);
++    let reference = &mono[natural..natural + len];
++    let score = |p: usize, stride: usize| -> f32 {
++        let (mut dot, mut energy) = (0.0f32, 1e-9f32);
++        let mut i = 0;
++        while i < len {
++            let s = mono[p + i];
++            dot += reference[i] * s;
++            energy += s * s;
++            i += stride;
++        }
++        dot / energy.sqrt()
++    };
++    let mut best = (lo, f32::MIN);
++    let mut p = lo;
++    while p <= hi {
++        let s = score(p, 4);
++        if s > best.1 {
++            best = (p, s);
++        }
++        p += 4;
++    }
++    let (from, to) = (best.0.saturating_sub(3).max(lo), (best.0 + 3).min(hi));
++    best.1 = f32::MIN;
++    for p in from..=to {
++        let s = score(p, 1);
++        if s > best.1 {
++            best = (p, s);
++        }
++    }
++    best.0
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn sine(freq: f32, rate: u32, seconds: f32) -> Vec<f32> {
++        (0..(rate as f32 * seconds) as usize).map(|i| (2.0 * PI * freq * i as f32 / rate as f32).sin() * 0.5).collect()
++    }
++
++    fn crossings(s: &[f32]) -> usize {
++        s.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count()
++    }
++
++    #[test]
++    fn keeps_pitch_while_shortening() {
++        let rate = 48_000;
++        let input = sine(220.0, rate, 2.0);
++        let out = wsola(&input, 1, rate, 1.25);
++        let seconds = out.len() as f32 / rate as f32;
++        assert!((seconds - 1.6).abs() < 0.05, "{seconds} s");
++        let hz = crossings(&out) as f32 / seconds;
++        assert!((hz - 220.0).abs() < 220.0 * 0.03, "{hz} Hz");
++        assert!(out.iter().all(|s| s.abs() <= 0.51));
++    }
++
++    #[test]
++    fn fits_exactly() {
++        let rate = 48_000;
++        let target = 48_000;
++        let (padded, how) = fit(vec![0.1; 1000], 1, rate, target, 1.25);
++        assert_eq!((padded.len(), how), (target, Fit::Padded));
++        let (stretched, how) = fit(sine(200.0, rate, 1.2), 1, rate, target, 1.25);
++        assert_eq!(stretched.len(), target);
++        assert!(matches!(how, Fit::Stretched(r) if (r - 1.2).abs() < 1e-3));
++        let (cut, how) = fit(sine(200.0, rate, 2.0), 1, rate, target, 1.25);
++        assert_eq!(cut.len(), target);
++        assert_eq!(how, Fit::StretchedAndCut(1.25));
++        assert!(cut[target - 1].abs() < 0.05);
++        let (stereo, _) = fit(vec![0.2; 2 * 70_000], 2, rate, target, 1.25);
++        assert_eq!(stereo.len(), 2 * target);
++    }
++}
+diff --git a/crates/larp-hle/src/dub/substitute.rs b/crates/larp-hle/src/dub/substitute.rs
+new file mode 100644
+index 0000000..96a5ecc
+--- /dev/null
++++ b/crates/larp-hle/src/dub/substitute.rs
+@@ -0,0 +1,209 @@
++//! Phase 2: writing the Portuguese line over the English one, packet by
++//! packet, in the decoder's own output.
++//!
++//! A voice is *listening* until its first sounding packet. That packet's
++//! hash picks the pack's lines that start with it (a line the speech hook
++//! named first), and the voice is *dubbing*: each packet's output is
++//! replaced by the Portuguese samples at the same position of the line's
++//! timeline. The next prints confirm the choice or move to another
++//! candidate at the same position; when none is left, or the line has no
++//! Portuguese file, or it does not load in time, the voice stays *English*.
++//! Once the English line's length has played, the voice is *done* and
++//! passes the game's audio through until it restarts.
++//!
++//! The game's own processing (position, reverb, the phone and radio
++//! filters, volume) comes after the decoder, so it applies to the
++//! Portuguese line as it did to the English one.
++
++use std::sync::Arc;
++
++use super::config::Config;
++use super::loader::{self, Load};
++use super::pack::Pack;
++use super::{Pcm, Voice, VoiceId, correlate};
++
++#[derive(Default)]
++pub enum State {
++    #[default]
++    Listening,
++    Dubbing {
++        entry: u32,
++        /// Lines with the same prints so far, in preference order.
++        others: Vec<u32>,
++        audio: Option<Arc<Vec<f32>>>,
++        /// Frames muted waiting for `audio`.
++        waited: u64,
++    },
++    English,
++    Done,
++}
++
++impl State {
++    pub fn name(&self) -> &'static str {
++        match self {
++            Self::Listening => "listening",
++            Self::Dubbing { audio: Some(_), .. } => "dubbing",
++            Self::Dubbing { audio: None, .. } => "waiting",
++            Self::English => "english",
++            Self::Done => "dubbed",
++        }
++    }
++}
++
++/// One packet of a voice. `hash` is the packet's print when it was taken
++/// (a sounding packet among the first few), `voice.position` the frames
++/// before it.
++pub(super) fn apply(
++    voice: &mut Voice,
++    id: VoiceId,
++    hash: Option<u64>,
++    pcm: &mut Pcm<'_>,
++    pack: &Pack,
++    config: &Config,
++) {
++    let frames = (pcm.len() / voice.channels.max(1)) as u64;
++    voice.sub = match std::mem::take(&mut voice.sub) {
++        State::Listening => match hash {
++            Some(h) => choose(voice, id, h, pack),
++            None => State::Listening,
++        },
++        State::Dubbing { entry, others, audio, waited } => confirm(voice, hash, pack, entry, others, audio, waited),
++        other => other,
++    };
++    let mut next = None;
++    if let State::Dubbing { entry, audio, waited, .. } = &mut voice.sub {
++        if audio.is_none() {
++            match loader::get(*entry) {
++                Load::Ready(a) => *audio = Some(a),
++                Load::Loading => {}
++                Load::Failed => next = Some(State::English),
++            }
++        }
++        if next.is_none() {
++            match audio {
++                Some(a) => write(pcm, a.as_slice(), voice.position, voice.channels),
++                None => {
++                    *waited += frames;
++                    if config.wait.as_secs_f64() * f64::from(voice.rate) < *waited as f64 {
++                        tracing::debug!(id = %pack.entry(*entry).id, "dubbing: line not ready in time, kept in English");
++                        next = Some(State::English);
++                    } else {
++                        pcm.silence();
++                    }
++                }
++            }
++            if next.is_none() && voice.position + frames >= pack.entry(*entry).frames {
++                next = Some(State::Done);
++            }
++        }
++    }
++    if let Some(state) = next {
++        voice.sub = state;
++    }
++}
++
++/// The voice's first sounding packet: the lines that start with it.
++fn choose(voice: &Voice, id: VoiceId, hash: u64, pack: &Pack) -> State {
++    let mut lines: Vec<u32> = pack
++        .first(hash)
++        .iter()
++        .copied()
++        .filter(|&i| {
++            let e = pack.entry(i);
++            e.channels == voice.channels && e.rate == voice.rate
++        })
++        .collect();
++    if lines.is_empty() {
++        return State::English;
++    }
++    if let Some(names) = correlate::names(id) {
++        // Stable: a line with the hook's names first, the rest in pack order.
++        lines.sort_by_key(|&i| !pack.entry(i).named(&names));
++    }
++    let entry = lines.remove(0);
++    loader::request(entry);
++    State::Dubbing { entry, others: lines, audio: None, waited: 0 }
++}
++
++/// A later print: keeps the line if it still fits, else moves to the next
++/// one that does.
++fn confirm(
++    voice: &Voice,
++    hash: Option<u64>,
++    pack: &Pack,
++    mut entry: u32,
++    mut others: Vec<u32>,
++    mut audio: Option<Arc<Vec<f32>>>,
++    mut waited: u64,
++) -> State {
++    if let Some(h) = hash {
++        let at = voice.prints.len().saturating_sub(1);
++        others.retain(|&i| pack.entry(i).print_fits(at, h));
++        if !pack.entry(entry).print_fits(at, h) {
++            if others.is_empty() {
++                tracing::debug!(id = %pack.entry(entry).id, at, "dubbing: voice left its line's prints, kept in English");
++                return State::English;
++            }
++            entry = others.remove(0);
++            audio = None;
++            waited = 0;
++            loader::request(entry);
++        }
++    }
++    State::Dubbing { entry, others, audio, waited }
++}
++
++/// The line's samples at `position`; silence past its end.
++fn write(pcm: &mut Pcm<'_>, audio: &[f32], position: u64, channels: usize) {
++    let start = position as usize * channels;
++    for i in 0..pcm.len() {
++        pcm.set(i, audio.get(start + i).copied().unwrap_or(0.0));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::dub::Codec;
++    use crate::dub::pack::test_entry;
++
++    #[test]
++    fn unknown_lines_stay_english() {
++        let pack = Pack::new(vec![test_entry("a", &[1, 2], 960)]);
++        let config = Config::from_lookup(|_| None);
++        let mut voice = Voice::new(48_000, 1);
++        voice.prints.push(77);
++        let mut samples = [0.5f32; 480];
++        let id = VoiceId { codec: Codec::Opus, owner: 0xB0, index: 0 };
++        apply(&mut voice, id, Some(77), &mut Pcm::F32(&mut samples), &pack, &config);
++        assert!(matches!(voice.sub, State::English));
++        assert!(samples.iter().all(|&s| s == 0.5));
++    }
++
++    #[test]
++    fn a_known_line_mutes_while_loading() {
++        // The loader is not started in tests, so the line stays loading.
++        let pack = Pack::new(vec![test_entry("a", &[1, 2], 96_000), test_entry("b", &[1, 3], 96_000)]);
++        let config = Config::from_lookup(|_| None);
++        let mut voice = Voice::new(48_000, 1);
++        voice.prints.push(1);
++        let mut samples = [0.5f32; 480];
++        let id = VoiceId { codec: Codec::Opus, owner: 0xB1, index: 0 };
++        apply(&mut voice, id, Some(1), &mut Pcm::F32(&mut samples), &pack, &config);
++        assert_eq!(voice.sub.name(), "waiting");
++        assert!(samples.iter().all(|&s| s == 0.0));
++        // The second print moves the voice to line b.
++        voice.position += 480;
++        voice.prints.push(3);
++        apply(&mut voice, id, Some(3), &mut Pcm::F32(&mut samples), &pack, &config);
++        assert!(matches!(voice.sub, State::Dubbing { entry: 1, .. }));
++    }
++
++    #[test]
++    fn writes_at_the_voice_position() {
++        let audio = [0.1, 0.2, 0.3, 0.4];
++        let mut out = [9i16; 3];
++        write(&mut Pcm::I16(&mut out), &audio, 2, 1);
++        assert_eq!(out, [crate::dub::wav::to_i16(0.3), crate::dub::wav::to_i16(0.4), 0]);
++    }
++}
+diff --git a/crates/larp-hle/src/dub/trace.rs b/crates/larp-hle/src/dub/trace.rs
+new file mode 100644
+index 0000000..4efe4a5
+--- /dev/null
++++ b/crates/larp-hle/src/dub/trace.rs
+@@ -0,0 +1,156 @@
++//! Phase 0: a JSON-lines log of speech lines and decoder voices, written by
++//! a thread of its own so the audio threads never wait on the disk.
++//!
++//! `<dir>/trace/trace-<unix seconds>.jsonl`, one object per line:
++//!
++//! | `ev` | when | fields |
++//! |------|------|--------|
++//! | `line` | the game plays a speech line | `context`, `other` |
++//! | `start` | a voice (re)starts | `codec`, `owner`, `index` |
++//! | `first` | its first decoded packet | `rate`, `channels`, `bytes`, `frames` |
++//! | `onset` | its first sounding packet | `ms` since start |
++//! | `match` | a voice and a line were paired | `context`, `other`, `delay_ms`, `order` |
++//! | `end` | a voice stops or restarts | `packets`, `frames`, `ms`, `peak`, `prints`, `outcome` |
++//!
++//! `scripts/dub/dubtool.py trace` summarizes it.
++
++use std::fmt::{Display, Write as _};
++use std::io::Write as _;
++use std::path::Path;
++use std::sync::OnceLock;
++use std::sync::mpsc::{Sender, channel};
++use std::time::{Instant, SystemTime, UNIX_EPOCH};
++
++static TX: OnceLock<Sender<String>> = OnceLock::new();
++static EPOCH: OnceLock<Instant> = OnceLock::new();
++
++/// Opens the log and starts its writer.
++pub fn start(dir: &Path) {
++    let folder = dir.join("trace");
++    if let Err(e) = std::fs::create_dir_all(&folder) {
++        tracing::warn!("dubbing: trace folder {}: {e}", folder.display());
++        return;
++    }
++    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
++    let path = folder.join(format!("trace-{unix}.jsonl"));
++    let file = match std::fs::File::create(&path) {
++        Ok(f) => f,
++        Err(e) => {
++            tracing::warn!("dubbing: trace log {}: {e}", path.display());
++            return;
++        }
++    };
++    EPOCH.get_or_init(Instant::now);
++    let (tx, rx) = channel::<String>();
++    if TX.set(tx).is_err() {
++        return;
++    }
++    let spawned = std::thread::Builder::new().name("larp dub trace".into()).spawn(move || {
++        let mut out = std::io::BufWriter::new(file);
++        while let Ok(line) = rx.recv() {
++            let _ = writeln!(out, "{line}");
++            while let Ok(more) = rx.try_recv() {
++                let _ = writeln!(out, "{more}");
++            }
++            let _ = out.flush();
++        }
++    });
++    match spawned {
++        Ok(_) => tracing::info!("dubbing: trace log {}", path.display()),
++        Err(e) => tracing::warn!("dubbing: trace writer not started: {e}"),
++    }
++}
++
++pub fn enabled() -> bool {
++    TX.get().is_some()
++}
++
++/// One log line, built field by field.
++pub struct Event {
++    text: String,
++}
++
++impl Event {
++    pub fn new(kind: &str) -> Self {
++        let t = EPOCH.get().map_or(0, |e| e.elapsed().as_micros() as u64);
++        let mut text = String::with_capacity(192);
++        let _ = write!(text, "{{\"t_us\":{t},\"ev\":");
++        push_str(&mut text, kind);
++        Self { text }
++    }
++
++    pub fn num(mut self, key: &str, value: impl Display) -> Self {
++        self.key(key);
++        let _ = write!(self.text, "{value}");
++        self
++    }
++
++    pub fn float(mut self, key: &str, value: f64) -> Self {
++        self.key(key);
++        if value.is_finite() {
++            let _ = write!(self.text, "{value:.6}");
++        } else {
++            self.text.push_str("null");
++        }
++        self
++    }
++
++    pub fn str(mut self, key: &str, value: &str) -> Self {
++        self.key(key);
++        push_str(&mut self.text, value);
++        self
++    }
++
++    pub fn send(mut self) {
++        self.text.push('}');
++        if let Some(tx) = TX.get() {
++            let _ = tx.send(self.text);
++        }
++    }
++
++    fn key(&mut self, key: &str) {
++        self.text.push(',');
++        push_str(&mut self.text, key);
++        self.text.push(':');
++    }
++}
++
++/// A JSON string literal.
++fn push_str(out: &mut String, value: &str) {
++    out.push('"');
++    for c in value.chars() {
++        match c {
++            '"' => out.push_str("\\\""),
++            '\\' => out.push_str("\\\\"),
++            '\n' => out.push_str("\\n"),
++            '\r' => out.push_str("\\r"),
++            '\t' => out.push_str("\\t"),
++            c if (c as u32) < 0x20 => {
++                let _ = write!(out, "\\u{:04x}", c as u32);
++            }
++            c => out.push(c),
++        }
++    }
++    out.push('"');
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn escapes() {
++        let mut s = String::new();
++        push_str(&mut s, "a\"b\\c\n\u{1}");
++        assert_eq!(s, "\"a\\\"b\\\\c\\n\\u0001\"");
++    }
++
++    #[test]
++    fn builds_an_object() {
++        let e = Event::new("start").str("codec", "opus").num("index", 3).float("peak", 0.5);
++        let mut text = e.text;
++        text.push('}');
++        assert!(text.starts_with("{\"t_us\":"));
++        assert!(text.ends_with(",\"codec\":\"opus\",\"index\":3,\"peak\":0.500000}"));
++    }
++}
+diff --git a/crates/larp-hle/src/dub/wav.rs b/crates/larp-hle/src/dub/wav.rs
+new file mode 100644
+index 0000000..e750243
+--- /dev/null
++++ b/crates/larp-hle/src/dub/wav.rs
+@@ -0,0 +1,168 @@
++//! WAVE files: the dump writes 16-bit PCM, the pack reads 8/16/24/32-bit
++//! integer or 32-bit float PCM, any rate, any channel count.
++
++use std::path::Path;
++
++/// Interleaved samples in -1..1.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Audio {
++    pub rate: u32,
++    pub channels: usize,
++    pub samples: Vec<f32>,
++}
++
++impl Audio {
++    pub fn frames(&self) -> usize {
++        self.samples.len() / self.channels.max(1)
++    }
++}
++
++const PCM: u16 = 1;
++const FLOAT: u16 = 3;
++const EXTENSIBLE: u16 = 0xFFFE;
++
++fn u16le(b: &[u8], at: usize) -> u16 {
++    u16::from_le_bytes([b[at], b[at + 1]])
++}
++
++fn u32le(b: &[u8], at: usize) -> u32 {
++    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
++}
++
++pub fn parse(bytes: &[u8]) -> Result<Audio, String> {
++    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
++        return Err("not a RIFF/WAVE file".into());
++    }
++    let mut format = None;
++    let mut data = None;
++    let mut at = 12usize;
++    while at + 8 <= bytes.len() {
++        let id = &bytes[at..at + 4];
++        let size = u32le(bytes, at + 4) as usize;
++        let start = at + 8;
++        let end = start.saturating_add(size).min(bytes.len());
++        let body = &bytes[start..end];
++        if id == b"fmt " {
++            if body.len() < 16 {
++                return Err("short fmt chunk".into());
++            }
++            let mut tag = u16le(body, 0);
++            if tag == EXTENSIBLE && body.len() >= 26 {
++                tag = u16le(body, 24);
++            }
++            format = Some((tag, u16le(body, 2) as usize, u32le(body, 4), u16le(body, 14)));
++        } else if id == b"data" {
++            data = Some(body);
++        }
++        at = start.saturating_add(size).saturating_add(size & 1);
++    }
++    let (tag, channels, rate, bits) = format.ok_or("no fmt chunk")?;
++    let data = data.ok_or("no data chunk")?;
++    if channels == 0 || rate == 0 {
++        return Err("no channels or no rate".into());
++    }
++    let samples: Vec<f32> = match (tag, bits) {
++        (PCM, 8) => data.iter().map(|&b| (f32::from(b) - 128.0) / 128.0).collect(),
++        (PCM, 16) => data.chunks_exact(2).map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0).collect(),
++        (PCM, 24) => data
++            .chunks_exact(3)
++            .map(|s| (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0)
++            .collect(),
++        (PCM, 32) => data
++            .chunks_exact(4)
++            .map(|s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0)
++            .collect(),
++        (FLOAT, 32) => data
++            .chunks_exact(4)
++            .map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
++            .map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
++            .collect(),
++        _ => return Err(format!("unsupported WAVE format {tag} with {bits} bits")),
++    };
++    let whole = samples.len() / channels * channels;
++    let mut samples = samples;
++    samples.truncate(whole);
++    Ok(Audio { rate, channels, samples })
++}
++
++/// A 16-bit PCM WAVE file.
++pub fn encode_pcm16(audio: &Audio) -> Vec<u8> {
++    let channels = audio.channels.max(1) as u16;
++    let data_len = (audio.samples.len() * 2) as u32;
++    let mut out = Vec::with_capacity(44 + data_len as usize);
++    out.extend_from_slice(b"RIFF");
++    out.extend_from_slice(&(36 + data_len).to_le_bytes());
++    out.extend_from_slice(b"WAVEfmt ");
++    out.extend_from_slice(&16u32.to_le_bytes());
++    out.extend_from_slice(&PCM.to_le_bytes());
++    out.extend_from_slice(&channels.to_le_bytes());
++    out.extend_from_slice(&audio.rate.to_le_bytes());
++    out.extend_from_slice(&(audio.rate * u32::from(channels) * 2).to_le_bytes());
++    out.extend_from_slice(&(channels * 2).to_le_bytes());
++    out.extend_from_slice(&16u16.to_le_bytes());
++    out.extend_from_slice(b"data");
++    out.extend_from_slice(&data_len.to_le_bytes());
++    for &s in &audio.samples {
++        out.extend_from_slice(&to_i16(s).to_le_bytes());
++    }
++    out
++}
++
++pub fn to_i16(sample: f32) -> i16 {
++    (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
++}
++
++pub fn read(path: &Path) -> Result<Audio, String> {
++    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
++    parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
++}
++
++/// Writes through a temporary file, so a reader never sees half a file.
++pub fn write(path: &Path, audio: &Audio) -> std::io::Result<()> {
++    let partial = path.with_extension("wav.partial");
++    std::fs::write(&partial, encode_pcm16(audio))?;
++    std::fs::rename(&partial, path)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn pcm16_round_trip() {
++        let audio = Audio { rate: 48_000, channels: 2, samples: vec![0.0, 0.5, -0.5, 0.25] };
++        let back = parse(&encode_pcm16(&audio)).unwrap();
++        assert_eq!(back.rate, 48_000);
++        assert_eq!(back.channels, 2);
++        assert_eq!(back.frames(), 2);
++        for (a, b) in audio.samples.iter().zip(&back.samples) {
++            assert!((a - b).abs() < 1e-3);
++        }
++    }
++
++    #[test]
++    fn float_and_odd_chunks() {
++        let mut bytes = Vec::new();
++        bytes.extend_from_slice(b"RIFF\0\0\0\0WAVE");
++        // An odd-sized chunk before fmt, with its pad byte.
++        bytes.extend_from_slice(b"LIST\x03\0\0\0abc\0");
++        bytes.extend_from_slice(b"fmt \x10\0\0\0");
++        bytes.extend_from_slice(&FLOAT.to_le_bytes());
++        bytes.extend_from_slice(&1u16.to_le_bytes());
++        bytes.extend_from_slice(&24_000u32.to_le_bytes());
++        bytes.extend_from_slice(&96_000u32.to_le_bytes());
++        bytes.extend_from_slice(&4u16.to_le_bytes());
++        bytes.extend_from_slice(&32u16.to_le_bytes());
++        bytes.extend_from_slice(b"data\x08\0\0\0");
++        bytes.extend_from_slice(&0.75f32.to_le_bytes());
++        bytes.extend_from_slice(&(-2.0f32).to_le_bytes());
++        let audio = parse(&bytes).unwrap();
++        assert_eq!((audio.rate, audio.channels), (24_000, 1));
++        assert_eq!(audio.samples, vec![0.75, -1.0]);
++    }
++
++    #[test]
++    fn rejects_other_files() {
++        assert!(parse(b"OggS").is_err());
++    }
++}
+diff --git a/crates/larp-hle/src/lib.rs b/crates/larp-hle/src/lib.rs
+index 528c71e..7573ba9 100644
+--- a/crates/larp-hle/src/lib.rs
++++ b/crates/larp-hle/src/lib.rs
+@@ -11,6 +11,8 @@
+ //! Resolution order for every import: an implementation in [`modules`],
+ //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
+ 
++// PT-BR dubbing: English speech replaced as it is decoded (`docs/dubbing.md`).
++pub mod dub;
+ pub mod firstperson;
+ mod host;
+ pub mod modules;
+diff --git a/crates/larp-hle/src/modules/apu.rs b/crates/larp-hle/src/modules/apu.rs
+index d0c4588..ee0b4a2 100644
+--- a/crates/larp-hle/src/modules/apu.rs
++++ b/crates/larp-hle/src/modules/apu.rs
+@@ -324,11 +324,13 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult)
+                 if let Some(mut d) = reused {
+                     d.reset_state();
+                     *decoder = Some(d);
++                    crate::dub::voice_start(crate::dub::VoiceId::opus(owner(shared), stream as u32));
+                     S_OK
+                 } else {
+                     match Decoder::new(48_000, channels as usize) {
+                         Ok(d) if (1..=2).contains(&channels) => {
+                             *decoder = Some(d);
++                            crate::dub::voice_start(crate::dub::VoiceId::opus(owner(shared), stream as u32));
+                             S_OK
+                         }
+                         _ => {
+@@ -342,17 +344,19 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult)
+         Command::Deactivate => {
+             if let Some(d) = decoder.take() {
+                 shared.spare.lock().unwrap_or_else(|e| e.into_inner()).push(d);
++                crate::dub::voice_end(crate::dub::VoiceId::opus(owner(shared), stream as u32));
+             }
+         }
+         Command::Reset => {
+             if let Some(d) = decoder.as_mut() {
+                 d.reset_state();
++                crate::dub::voice_start(crate::dub::VoiceId::opus(owner(shared), stream as u32));
+             }
+         }
+         Command::Notify => {}
+         Command::Process(command) => {
+             PCM.with_borrow_mut(|pcm| match decoder.as_mut() {
+-                Some(d) => process(d, shared.options, &command, pcm, &mut result),
++                Some(d) => process(d, shared.options, &command, pcm, &mut result, owner(shared)),
+                 None => {
+                     odd("Opus stream: packet for a stream not active", stream, format_args!(""));
+                     result.error = INVALID_STREAM;
+@@ -363,6 +367,11 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult)
+     result
+ }
+ 
++/// A connection's identity for dubbing (`crate::dub`): its shared state's address.
++fn owner(shared: &Shared) -> usize {
++    shared as *const Shared as usize
++}
++
+ fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
+     c.state.lock().unwrap_or_else(|e| e.into_inner())
+ }
+@@ -454,6 +463,7 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
+     // SAFETY: made by `XApuConnect`; disconnected once.
+     let connection = unsafe { Box::from_raw(handle) };
+     super::dsp::wait_until_none(&connection.shared.in_flight, "audio decoder: disconnect");
++    crate::dub::owner_gone(crate::dub::Codec::Opus, owner(&connection.shared));
+     if connection.shared.event != 0 {
+         // SAFETY: our event.
+         unsafe { CloseHandle(connection.shared.event as HANDLE) };
+@@ -565,6 +575,7 @@ fn process(
+     command: &Process,
+     pcm: &mut Vec<f32>,
+     result: &mut ApuResult,
++    owner: usize,
+ ) {
+     let channels = decoder.channels();
+     let (input, input_length) = (command.input, command.input_length);
+@@ -594,7 +605,13 @@ fn process(
+     let frames = (decoded - first)
+         .min(command.frame_count as usize)
+         .min(output_length as usize / (4 * channels));
+-    let kept = &pcm[first * channels..(first + frames) * channels];
++    let kept = &mut pcm[first * channels..(first + frames) * channels];
++    if crate::dub::active() {
++        // PT-BR dubbing may put its own samples in place of these.
++        let voice = crate::dub::VoiceId::opus(owner, command.id.stream);
++        crate::dub::voice_packet(voice, packet, 48_000, channels, crate::dub::Pcm::F32(&mut *kept));
++    }
++    let kept = &*kept;
+     // SAFETY: `frames` is capped by the output byte length, and the guest
+     // buffer can be unaligned.
+     let write = |at: usize, value: f32| unsafe {
+diff --git a/crates/larp-hle/src/modules/audio.rs b/crates/larp-hle/src/modules/audio.rs
+index bc77f9a..5c9b288 100644
+--- a/crates/larp-hle/src/modules/audio.rs
++++ b/crates/larp-hle/src/modules/audio.rs
+@@ -835,6 +835,7 @@ impl Xma {
+         *lock(&slot.ring) = Taken::default();
+         self.active_mask[index as usize / 64].fetch_or(1 << (index % 64), Ordering::Release);
+         drop(voice);
++        crate::dub::voice_start(crate::dub::VoiceId::xma(context.0 as usize));
+         #[cfg(feature = "diagnostics")]
+         count::ENABLES.fetch_add(1, Ordering::Relaxed);
+         wake(index);
+@@ -850,6 +851,7 @@ impl Xma {
+             self.active_mask[index as usize / 64].fetch_and(!(1 << (index % 64)), Ordering::Release);
+             (voice.take(), *lock(&slot.ring))
+         };
++        crate::dub::voice_end(crate::dub::VoiceId::xma(context.0 as usize));
+         #[cfg(feature = "diagnostics")]
+         count::DISABLES.fetch_add(1, Ordering::Relaxed);
+         let Some(voice) = voice else {
+@@ -1230,6 +1232,16 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
+     }
+     let skip = (voice.skip * channels).min(pcm.len());
+     voice.skip -= skip / channels;
++    if crate::dub::active() {
++        // PT-BR dubbing may put its own samples in place of these.
++        crate::dub::voice_packet(
++            crate::dub::VoiceId::xma(context.0 as usize),
++            &voice.encoded,
++            context.sample_rate(),
++            channels,
++            crate::dub::Pcm::I16(&mut pcm[skip..]),
++        );
++    }
+     voice.pcm.extend(&pcm[skip..]);
+     if let Some(skip) = next_skip {
+         voice.skip = skip;
+diff --git a/docs/dubbing.md b/docs/dubbing.md
+new file mode 100644
+index 0000000..8b72fce
+--- /dev/null
++++ b/docs/dubbing.md
+@@ -0,0 +1,82 @@
++# PT-BR dubbing
++
++VODKA can play Portuguese (PT-BR) voice files in place of the game's English speech. Your own translation and voice pipeline makes the files; VODKA only exports the English lines and swaps in the Portuguese ones at runtime. No game files are changed, and the dubbing folder is never part of a VODKA release.
++
++The swap happens as the audio is decoded. The game still applies its own positioning, reverb, phone and radio filters, and volume to the Portuguese line. Lines are recognized by their audio, so a line plays in English when the pack has no Portuguese file for it.
++
++Choose a mode in **Settings → Game & Paths → PT-BR Dubbing**, or set `LARP_DUB` when you start `vodka.exe` directly.
++
++| Mode | `LARP_DUB` | What it does |
++|------|-----------|--------------|
++| Off | `off` | Nothing. Costs one atomic load per decoded packet. |
++| Trace | `trace` | Phase 0. Logs speech lines and decoder voices to `dub/trace/trace-*.jsonl`. |
++| Dump English lines | `dump` | Phase 1. Saves each spoken line to `dub/en/<id>.wav` and adds a row to `dub/manifest.tsv`. |
++| On | `on` | Phases 2 and 3. Plays `dub/ptbr/<id>.wav` in place of the English line. |
++
++The `dub` folder sits beside `vodka.exe`. Set `LARP_DUB_DIR` to use another folder.
++
++## Workflow
++
++1. **Check the pairing (once per game build).** Play for a few minutes with **Trace**, including cutscenes, street conversations and a phone call. Then run:
++
++   ```powershell
++   python scripts\dub\dubtool.py trace dub\trace\trace-<number>.jsonl
++   ```
++
++   The summary shows which codec and channel count the speech uses, how many lines were paired with a voice, and the delay between them. It also lists any settings worth changing.
++
++2. **Export the English lines.** Play with **Dump English lines**. Each line is saved once, at its longest length heard, so playing more of the game adds more lines. `manifest.tsv` columns:
++
++   | Column | Meaning |
++   |--------|---------|
++   | `id` | File name stem: the line's names plus a hash of its audio |
++   | `codec`, `rate`, `channels` | How the game decodes it |
++   | `frames` | Length of the English line, at `rate` |
++   | `context`, `other` | The game's two names for the line (`-` when unknown) |
++   | `prints` | Hashes of its first sounding packets, used to recognize it |
++
++3. **Translate.** For each `en/<id>.wav`, your system writes `ptbr/<id>.wav`.
++   - The file must start where the English one starts. Keep the leading silence.
++   - It should not run longer than the English line. Longer lines are sped up to fit, up to `LARP_DUB_MAX_STRETCH` (1.25x by default), and whatever still runs over is cut. The game ends the voice on the English timing, and lip sync and subtitles follow that timing.
++   - Any rate and channel count work. Supported formats: 8/16/24/32-bit PCM or 32-bit float WAVE.
++
++4. **Check the pack.**
++
++   ```powershell
++   python scripts\dub\dubtool.py check dub --todo dub\todo.txt
++   ```
++
++   This reports coverage, the lines that will be sped up or cut, unreadable files and files not in the manifest. `todo.txt` lists the lines still to translate.
++
++5. **Play with On.**
++
++## How a line is replaced
++
++- **Recognizing the line.** The game's assets don't change between runs, so a line's encoded packets are the same bytes every time it plays. The hash of the first packet with sound picks the matching lines in the pack. Lines the speech hook named come first. The next few packets confirm the match or switch to another candidate at the same position.
++- **Loading.** Portuguese audio is read, converted to the voice's rate and channel count, fitted to the English length and cached by a background thread (`LARP_DUB_CACHE_MB`). The speech hook requests a line as soon as the game plays it, before its audio starts. If a line is not ready within `LARP_DUB_WAIT_MS`, it plays in English.
++- **Speech hook.** `aud_speech_line_play_q` is mapped for build 1.0.2.1 (`larp_game::hooks::Speech`). On other builds, lines are still recognized by their audio. However, the dump keeps only unnamed voices (`LARP_DUB_DUMP_ALL=1`), and nothing is loaded early.
++
++## Settings
++
++| Variable | Default | Meaning |
++|----------|---------|---------|
++| `LARP_DUB_DIR` | `dub` beside `vodka.exe` | The dubbing folder |
++| `LARP_DUB_TRACE` | `0` | `1` writes the trace log in the other modes too |
++| `LARP_DUB_CODECS` | `opus,xma` | Decoders to watch |
++| `LARP_DUB_SPEECH_CHANNELS` | `mono` | `any` also pairs stereo voices with speech lines |
++| `LARP_DUB_WINDOW_MS` | `400` | Largest gap between a line and its voice when pairing them |
++| `LARP_DUB_DUMP_ALL` | `0` | `1` also dumps voices no line named |
++| `LARP_DUB_PRINTS` | `8` | Packets with sound hashed per line |
++| `LARP_DUB_MAX_STRETCH` | `1.25` | Most a long Portuguese line is sped up |
++| `LARP_DUB_WAIT_MS` | `150` | How long a line stays muted waiting for its audio |
++| `LARP_DUB_CACHE_MB` | `384` | Prepared Portuguese audio kept in memory |
++| `LARP_DUB_GAIN` | `1.0` | Volume of the Portuguese audio |
++| `LARP_DUB_MAX_CAPTURE_S` | `120` | Voices longer than this are not dumped |
++
++## Limits
++
++- Lip movement follows the English animation.
++- Subtitles stay in the language chosen in the game.
++- If one decoder stream carried several lines without a restart, the lines after the first stay in English. The trace shows this.
++- When the game is patched, the speech hook's address must be mapped again for the new build. Audio recognition keeps working without it.
++- Portuguese voices based on the original actors' performances may need their permission. Distribute packs separately from VODKA.
+diff --git a/launcher/src-tauri/src/config.rs b/launcher/src-tauri/src/config.rs
+index 4bc563f..7e41333 100644
+--- a/launcher/src-tauri/src/config.rs
++++ b/launcher/src-tauri/src/config.rs
+@@ -106,6 +106,8 @@ pub struct LaunchOptions {
+     pub weather_fix: bool,
+     /// Restore missing rainfall during free roam.
+     pub rain_fix: bool,
++    /// PT-BR dubbing (`LARP_DUB`): `off`, `on`, `dump` or `trace`.
++    pub dubbing: String,
+     pub gpu_crash_diagnostics: bool,
+     #[serde(flatten, with = "ds_input")]
+     pub ds_input: PlayStationInput,
+@@ -147,6 +149,7 @@ impl Default for LaunchOptions {
+             async_compute: true,
+             weather_fix: false,
+             rain_fix: false,
++            dubbing: "off".into(),
+             gpu_crash_diagnostics: false,
+             ds_input: PlayStationInput::Auto,
+             ds_triggers: true,
+diff --git a/launcher/src-tauri/src/platform/linux/runner.rs b/launcher/src-tauri/src/platform/linux/runner.rs
+index 3b3f120..be9e397 100644
+--- a/launcher/src-tauri/src/platform/linux/runner.rs
++++ b/launcher/src-tauri/src/platform/linux/runner.rs
+@@ -198,6 +198,7 @@ impl LaunchContext {
+                 "LARP_MNK_BINDINGS",
+                 "LARP_NO_MODS",
+                 "LARP_RAIN_FIX",
++                "LARP_DUB",
+             ] {
+                 cmd.env_remove(k);
+             }
+diff --git a/launcher/src-tauri/src/process/environment.rs b/launcher/src-tauri/src/process/environment.rs
+index 519d379..0936fc2 100644
+--- a/launcher/src-tauri/src/process/environment.rs
++++ b/launcher/src-tauri/src/process/environment.rs
+@@ -92,6 +92,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
+     "LARP_ASYNC_COMPUTE",
+     "LARP_WEATHER_FIX",
+     "LARP_RAIN_FIX",
++    "LARP_DUB",
+     "LARP_DS_TRIGGERS",
+     "LARP_DS_HAPTICS",
+     "LARP_DS_TRIGGER_STRENGTH",
+@@ -442,6 +443,15 @@ pub(super) fn build(
+     } else {
+         child.env_remove("LARP_RAIN_FIX");
+     }
++    // PT-BR dubbing reads `dub` beside vodka.exe unless LARP_DUB_DIR says otherwise.
++    match launch.dubbing.as_str() {
++        mode @ ("on" | "dump" | "trace") if kind == Kind::Play => {
++            child.env("LARP_DUB", mode);
++        }
++        _ => {
++            child.env_remove("LARP_DUB");
++        }
++    }
+     // DualSense: left unset when on, so they turn on only while a PlayStation
+     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
+     if !launch.ds_triggers {
+diff --git a/launcher/src-tauri/src/process/tests_contract.rs b/launcher/src-tauri/src/process/tests_contract.rs
+index 5f1bb9d..21ee48b 100644
+--- a/launcher/src-tauri/src/process/tests_contract.rs
++++ b/launcher/src-tauri/src/process/tests_contract.rs
+@@ -156,6 +156,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
+         async_compute: false,
+         weather_fix: true,
+         rain_fix: true,
++        dubbing: "on".into(),
+         gpu_crash_diagnostics: true,
+         ds_input: PlayStationInput::Sdl,
+         ds_triggers: false,
+@@ -223,6 +224,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
+         ("LARP_DS_HAPTICS", "0"),
+         ("LARP_DS_LIGHTBAR", "amber"),
+         ("LARP_DS_TRIGGERS", "0"),
++        ("LARP_DUB", "on"),
+         ("LARP_DS_TRIGGER_STRENGTH", "weak"),
+         ("LARP_GAME_LANGUAGE", "pt-BR"),
+         ("LARP_HIDE_PIPELINE_BANNER", "1"),
+@@ -461,7 +463,7 @@ const MANAGED: &str = "
+     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
+     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
+     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
+-    WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
++    WEATHER_FIX RAIN_FIX DUB DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
+     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE UPSCALER
+     UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX
+     FRAME_WARP_MAX_DEG TEXTURE_DETAIL DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES
+diff --git a/launcher/src-tauri/src/tests_contract.rs b/launcher/src-tauri/src/tests_contract.rs
+index d3ac6a6..8b7e474 100644
+--- a/launcher/src-tauri/src/tests_contract.rs
++++ b/launcher/src-tauri/src/tests_contract.rs
+@@ -86,7 +86,7 @@ fn empty_config_has_the_windows_wire_defaults() {
+             "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true,
+             "gameLanguage": "auto", "ultrawide": false, "disableNativeMods": false,
+             "allowTearing": true, "vsync": false, "asyncCompute": true,
+-            "weatherFix": false, "rainFix": false, "gpuCrashDiagnostics": false,
++            "weatherFix": false, "rainFix": false, "dubbing": "off", "gpuCrashDiagnostics": false,
+             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
+             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
+             "useMfgUnlocker": true, "mfgUnlocker": ""
+diff --git a/launcher/src/controls.ts b/launcher/src/controls.ts
+index bdcfc7e..a5ebcbf 100644
+--- a/launcher/src/controls.ts
++++ b/launcher/src/controls.ts
+@@ -223,6 +223,13 @@ export const launchFields: LaunchFieldMeta[] = [
+     description: 'Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.',
+     control: 'toggle',
+   },
++  {
++    key: 'dubbing',
++    label: 'PT-BR Dubbing (Experimental)',
++    description: 'Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.',
++    control: 'select',
++    choices: [['off', 'Off'], ['on', 'On'], ['dump', 'Dump English lines'], ['trace', 'Trace lines and voices']],
++  },
+   {
+     key: 'asyncCompute',
+     label: 'Async Compute Queue',
+@@ -525,7 +532,7 @@ export const upscalingTabFields: string[] = [
+ ]
+ 
+ /** Game & everyday paths tab (launch preference + core user directories). */
+-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
++export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix', 'dubbing']
+ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
+ 
+ /** Advanced tuning fields moved cleanly out of everyday tabs. */
+diff --git a/launcher/src/locales/ar.ts b/launcher/src/locales/ar.ts
+index cb6a01f..e0a50c6 100644
+--- a/launcher/src/locales/ar.ts
++++ b/launcher/src/locales/ar.ts
+@@ -578,6 +578,10 @@ export default {
+   "Duplicate name": "اسم مكرّر",
+   "Dynamic (game)": "ديناميكي (حسب اللعبة)",
+   "Rain Fix (Experimental)": "إصلاح المطر (تجريبي)",
++  "PT-BR Dubbing (Experimental)": "دبلجة PT-BR (تجريبية)",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "يشغّل ملفات الصوت البرتغالية من مجلد dub بدلًا من الكلام الإنجليزي. يحفظ التصدير الجمل الإنجليزية للترجمة، ويسجّل التتبع كيفية مطابقة الجمل مع الأصوات.",
++  "Dump English lines": "تصدير الجمل الإنجليزية",
++  "Trace lines and voices": "تتبع الجمل والأصوات",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "يعيد هطول المطر عند غيابه أثناء التجول الحر في الإصدار 1.0.2.1. تحتفظ المهام والمشاهد السينمائية بالطقس الخاص بها.",
+   "Rain Fix override (F10)": "تجاوز إعداد إصلاح المطر (F10)",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "يتبع الوضع التلقائي إعداد المشغّل. يتجاوزه اختيار التشغيل أو الإيقاف، ويُحفظ الاختيار من قائمة F10.",
+diff --git a/launcher/src/locales/de.ts b/launcher/src/locales/de.ts
+index d084f91..b0bffa9 100644
+--- a/launcher/src/locales/de.ts
++++ b/launcher/src/locales/de.ts
+@@ -603,6 +603,10 @@ export default {
+   "DualSense Haptics (USB)": "DualSense-Haptik (USB)",
+   "Dynamic (game)": "Dynamisch (Spiel)",
+   "Rain Fix (Experimental)": "Regenkorrektur (experimentell)",
++  "PT-BR Dubbing (Experimental)": "PT-BR-Synchronisation (experimentell)",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "Spielt portugiesische Sprachdateien aus dem Ordner dub statt der englischen Sprachausgabe ab. Exportieren speichert die englischen Sätze zur Übersetzung; Protokollieren zeichnet auf, wie Sätze und Stimmen zusammenpassen.",
++  "Dump English lines": "Englische Sätze exportieren",
++  "Trace lines and voices": "Sätze und Stimmen protokollieren",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "Behebt fehlenden Regen im freien Spiel in Version 1.0.2.1. Das Wetter in Missionen und Zwischensequenzen bleibt unverändert.",
+   "Rain Fix override (F10)": "Regenkorrektur überschreiben (F10)",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "„Automatisch“ übernimmt die Einstellung des Launchers. „Ein“ oder „Aus“ hat Vorrang und wird im F10-Menü gespeichert.",
+diff --git a/launcher/src/locales/es.ts b/launcher/src/locales/es.ts
+index 7404d9c..831bcad 100644
+--- a/launcher/src/locales/es.ts
++++ b/launcher/src/locales/es.ts
+@@ -603,6 +603,10 @@ export default {
+   "DualSense Haptics (USB)": "Respuesta háptica del DualSense (USB)",
+   "Dynamic (game)": "Dinámico (juego)",
+   "Rain Fix (Experimental)": "Corrección de lluvia (experimental)",
++  "PT-BR Dubbing (Experimental)": "Doblaje PT-BR (experimental)",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "Reproduce las voces en portugués de la carpeta dub en lugar del habla en inglés. Exportar guarda las frases en inglés para traducirlas; Rastrear registra cómo se emparejan frases y voces.",
++  "Dump English lines": "Exportar frases en inglés",
++  "Trace lines and voices": "Rastrear frases y voces",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "Restablece la lluvia cuando falta en el modo libre de la versión 1.0.2.1. Las misiones y las cinemáticas conservan su propio clima.",
+   "Rain Fix override (F10)": "Ajuste de lluvia en F10",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "En automático se usa el ajuste del lanzador. Activarlo o desactivarlo en F10 tiene prioridad y se guarda.",
+diff --git a/launcher/src/locales/fr.ts b/launcher/src/locales/fr.ts
+index b601463..b525bed 100644
+--- a/launcher/src/locales/fr.ts
++++ b/launcher/src/locales/fr.ts
+@@ -644,6 +644,10 @@ export default {
+   "DualSense Haptics (USB)": "Retour haptique DualSense (USB)",
+   "Dynamic (game)": "Dynamique (jeu)",
+   "Rain Fix (Experimental)": "Correction de la pluie (expérimental)",
++  "PT-BR Dubbing (Experimental)": "Doublage PT-BR (expérimental)",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "Lit les fichiers vocaux portugais du dossier dub à la place des dialogues anglais. Exporter enregistre les répliques anglaises pour la traduction ; Tracer journalise l’association des répliques et des voix.",
++  "Dump English lines": "Exporter les répliques anglaises",
++  "Trace lines and voices": "Tracer répliques et voix",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "Rétablit la pluie manquante en mode libre dans la version 1.0.2.1. Les missions et les cinématiques conservent leur propre météo.",
+   "Rain Fix override (F10)": "Priorité du réglage de pluie (F10)",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "Le mode auto suit le réglage du lanceur. Le choix Activé ou Désactivé dans le menu F10 est prioritaire et mémorisé.",
+diff --git a/launcher/src/locales/it.ts b/launcher/src/locales/it.ts
+index 4652d27..2a175b3 100644
+--- a/launcher/src/locales/it.ts
++++ b/launcher/src/locales/it.ts
+@@ -603,6 +603,10 @@ export default {
+   "DualSense Haptics (USB)": "Feedback aptico DualSense (USB)",
+   "Dynamic (game)": "Dinamico (gioco)",
+   "Rain Fix (Experimental)": "Correzione della pioggia (sperimentale)",
++  "PT-BR Dubbing (Experimental)": "Doppiaggio PT-BR (sperimentale)",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "Riproduce i file vocali in portoghese della cartella dub al posto del parlato inglese. Esporta salva le battute inglesi per la traduzione; Traccia registra come battute e voci si abbinano.",
++  "Dump English lines": "Esporta battute inglesi",
++  "Trace lines and voices": "Traccia battute e voci",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "Ripristina la pioggia quando manca in modalità libera nella versione 1.0.2.1. Il meteo delle missioni e dei filmati resta invariato.",
+   "Rain Fix override (F10)": "Priorità correzione pioggia (F10)",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "In automatico si usa la scelta del launcher. Attivando o disattivando la correzione nel menu F10, la scelta viene salvata e ha la precedenza.",
+diff --git a/launcher/src/locales/ja.ts b/launcher/src/locales/ja.ts
+index f05d70f..18864de 100644
+--- a/launcher/src/locales/ja.ts
++++ b/launcher/src/locales/ja.ts
+@@ -537,6 +537,10 @@ export default {
+   "Duplicate name": "名前が重複しています",
+   "Dynamic (game)": "ダイナミック (ゲーム)",
+   "Rain Fix (Experimental)": "雨の修正 (試験的)",
++  "PT-BR Dubbing (Experimental)": "PT-BR吹き替え（実験的）",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "英語の音声の代わりに dub フォルダーのポルトガル語音声を再生します。エクスポートは翻訳用に英語のセリフを保存し、トレースはセリフと音声の対応を記録します。",
++  "Dump English lines": "英語のセリフをエクスポート",
++  "Trace lines and voices": "セリフと音声をトレース",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "ビルド 1.0.2.1 のフリーロームで雨が降らない問題を修正します。ミッションやカットシーンの天候は変わりません。",
+   "Rain Fix override (F10)": "雨の修正の上書き (F10)",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "「自動」ではランチャーの設定に従います。F10 メニューでオンまたはオフを選ぶと、その設定が優先され、保存されます。",
+diff --git a/launcher/src/locales/ko.ts b/launcher/src/locales/ko.ts
+index 77986fb..0b8c6bb 100644
+--- a/launcher/src/locales/ko.ts
++++ b/launcher/src/locales/ko.ts
+@@ -612,6 +612,10 @@ export default {
+   "Duplicate name": "파일 이름 중복",
+   "Dynamic (game)": "동적 (게임 연동)",
+   "Rain Fix (Experimental)": "비 효과 수정 (실험적)",
++  "PT-BR Dubbing (Experimental)": "PT-BR 더빙(실험적)",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "영어 음성 대신 dub 폴더의 포르투갈어 음성 파일을 재생합니다. 내보내기는 번역용 영어 대사를 저장하고, 추적은 대사와 음성의 연결을 기록합니다.",
++  "Dump English lines": "영어 대사 내보내기",
++  "Trace lines and voices": "대사와 음성 추적",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "빌드 1.0.2.1에서 자유 탐험 중 비가 내리지 않는 문제를 수정합니다. 임무와 컷신의 날씨는 그대로 유지됩니다.",
+   "Rain Fix override (F10)": "비 효과 수정 설정 재정의 (F10)",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "자동은 런처 설정을 따릅니다. F10 메뉴에서 켜기 또는 끄기를 선택하면 해당 설정이 우선 적용되고 저장됩니다.",
+diff --git a/launcher/src/locales/pl.ts b/launcher/src/locales/pl.ts
+index f640a55..a086f0d 100644
+--- a/launcher/src/locales/pl.ts
++++ b/launcher/src/locales/pl.ts
+@@ -603,6 +603,10 @@ export default {
+   "DualSense Haptics (USB)": "Efekty dotykowe DualSense (USB)",
+   "Dynamic (game)": "Dynamiczny (gra)",
+   "Rain Fix (Experimental)": "Poprawka deszczu (eksperymentalna)",
++  "PT-BR Dubbing (Experimental)": "Dubbing PT-BR (eksperymentalny)",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "Odtwarza portugalskie nagrania głosowe z folderu dub zamiast angielskich kwestii. Eksport zapisuje angielskie kwestie do tłumaczenia; Śledzenie zapisuje, jak kwestie łączą się z głosami.",
++  "Dump English lines": "Eksportuj angielskie kwestie",
++  "Trace lines and voices": "Śledź kwestie i głosy",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "Przywraca brakujący deszcz podczas swobodnej gry w wersji 1.0.2.1. Pogoda w misjach i przerywnikach pozostaje bez zmian.",
+   "Rain Fix override (F10)": "Nadpisanie poprawki deszczu (F10)",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "Tryb automatyczny korzysta z ustawienia programu uruchamiającego. Włączenie lub wyłączenie w menu F10 ma pierwszeństwo i jest zapisywane.",
+diff --git a/launcher/src/locales/pt-BR.ts b/launcher/src/locales/pt-BR.ts
+index c1e7809..dc8138e 100644
+--- a/launcher/src/locales/pt-BR.ts
++++ b/launcher/src/locales/pt-BR.ts
+@@ -603,6 +603,10 @@ export default {
+   "DualSense Haptics (USB)": "Resposta tátil do DualSense (USB)",
+   "Dynamic (game)": "Dinâmico (jogo)",
+   "Rain Fix (Experimental)": "Correção da chuva (experimental)",
++  "PT-BR Dubbing (Experimental)": "Dublagem PT-BR (experimental)",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "Reproduz as falas em português da pasta dub no lugar das falas em inglês. Exportar salva as falas em inglês para tradução; Rastrear registra como falas e vozes se correspondem.",
++  "Dump English lines": "Exportar falas em inglês",
++  "Trace lines and voices": "Rastrear falas e vozes",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "Restaura a chuva quando ela não aparece no modo livre da versão 1.0.2.1. As missões e cenas mantêm o próprio clima.",
+   "Rain Fix override (F10)": "Substituir ajuste de chuva (F10)",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "O modo automático segue o inicializador. Ativar ou desativar a correção pelo menu F10 tem prioridade e salva a escolha.",
+diff --git a/launcher/src/locales/ru.ts b/launcher/src/locales/ru.ts
+index 4bad80c..d825b17 100644
+--- a/launcher/src/locales/ru.ts
++++ b/launcher/src/locales/ru.ts
+@@ -624,6 +624,10 @@ export default {
+   "Duplicate name": "Повтор имени файла",
+   "Dynamic (game)": "По игре",
+   "Rain Fix (Experimental)": "Исправление дождя (экспериментальное)",
++  "PT-BR Dubbing (Experimental)": "Дубляж PT-BR (экспериментально)",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "Воспроизводит португальские файлы озвучки из папки dub вместо английской речи. Экспорт сохраняет английские реплики для перевода; Трассировка записывает, как сопоставляются реплики и голоса.",
++  "Dump English lines": "Экспорт английских реплик",
++  "Trace lines and voices": "Трассировка реплик и голосов",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "Возвращает пропавший дождь в свободном режиме в версии 1.0.2.1. Погода в миссиях и сюжетных сценах не меняется.",
+   "Rain Fix override (F10)": "Настройка дождя в F10",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "В автоматическом режиме используется настройка лаунчера. Включение или отключение в меню F10 имеет приоритет и сохраняется.",
+diff --git a/launcher/src/locales/tr.ts b/launcher/src/locales/tr.ts
+index c02f894..3b5a7ca 100644
+--- a/launcher/src/locales/tr.ts
++++ b/launcher/src/locales/tr.ts
+@@ -578,6 +578,10 @@ export default {
+   "Duplicate name": "Aynı dosya adı",
+   "Dynamic (game)": "Dinamik (oyun)",
+   "Rain Fix (Experimental)": "Yağmur düzeltmesi (deneysel)",
++  "PT-BR Dubbing (Experimental)": "PT-BR Dublaj (Deneysel)",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "İngilizce konuşmalar yerine dub klasöründeki Portekizce ses dosyalarını oynatır. Dışa aktarma, İngilizce replikleri çeviri için kaydeder; İzleme, repliklerin seslerle nasıl eşleştiğini kaydeder.",
++  "Dump English lines": "İngilizce replikleri dışa aktar",
++  "Trace lines and voices": "Replikleri ve sesleri izle",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "1.0.2.1 sürümünde serbest dolaşımda yağmurun yağmaması sorununu giderir. Görevlerde ve ara sahnelerde hava durumu değişmez.",
+   "Rain Fix override (F10)": "Yağmur ayarını geçersiz kıl (F10)",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "Otomatik mod başlatıcıdaki ayarı kullanır. F10 menüsünde Açık veya Kapalı seçilirse bu seçim kaydedilir ve öncelikli olur.",
+diff --git a/launcher/src/locales/zh-CN.ts b/launcher/src/locales/zh-CN.ts
+index 310a011..9f3b5ac 100644
+--- a/launcher/src/locales/zh-CN.ts
++++ b/launcher/src/locales/zh-CN.ts
+@@ -607,6 +607,10 @@ export default {
+   "Duplicate name": "文件名重复",
+   "Dynamic (game)": "动态（跟随游戏）",
+   "Rain Fix (Experimental)": "降雨修复（实验性）",
++  "PT-BR Dubbing (Experimental)": "PT-BR 配音（实验性）",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "使用 dub 文件夹中的葡萄牙语语音文件代替英语语音播放。导出会保存英语台词以供翻译；跟踪会记录台词与语音的对应关系。",
++  "Dump English lines": "导出英语台词",
++  "Trace lines and voices": "跟踪台词和语音",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "修复 1.0.2.1 版本中自由探索时本应下雨却没有雨的问题。任务和过场动画的天气保持不变。",
+   "Rain Fix override (F10)": "覆盖降雨修复设置（F10）",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "选择“自动”时沿用启动器设置。在 F10 菜单中选择“开”或“关”会优先使用并保存该选项。",
+diff --git a/launcher/src/locales/zh-TW.ts b/launcher/src/locales/zh-TW.ts
+index 1fa46cb..e5fc079 100644
+--- a/launcher/src/locales/zh-TW.ts
++++ b/launcher/src/locales/zh-TW.ts
+@@ -617,6 +617,10 @@ export default {
+   "Duplicate name": "檔名重複",
+   "Dynamic (game)": "動態（跟隨遊戲）",
+   "Rain Fix (Experimental)": "降雨修正（實驗性）",
++  "PT-BR Dubbing (Experimental)": "PT-BR 配音（實驗性）",
++  "Plays Portuguese voice files from the dub folder in place of the English speech. Dump saves the English lines for translation; Trace logs how lines and voices pair.": "以 dub 資料夾中的葡萄牙語語音檔取代英語語音播放。匯出會儲存英語台詞以供翻譯；追蹤會記錄台詞與語音的對應關係。",
++  "Dump English lines": "匯出英語台詞",
++  "Trace lines and voices": "追蹤台詞與語音",
+   "Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.": "修正 1.0.2.1 版本中自由探索時該下雨卻沒下雨的問題。任務和過場動畫的天氣維持不變。",
+   "Rain Fix override (F10)": "覆寫降雨修正設定（F10）",
+   "Auto follows the launcher toggle. On or Off overrides it and is saved by F10.": "選擇「自動」時會沿用啟動器設定。在 F10 選單中選擇「開啟」或「關閉」會優先套用並儲存該選項。",
+diff --git a/launcher/src/types.ts b/launcher/src/types.ts
+index 3c25f06..82e3b14 100644
+--- a/launcher/src/types.ts
++++ b/launcher/src/types.ts
+@@ -62,6 +62,8 @@ export interface LaunchOptions {
+   asyncCompute: boolean
+   weatherFix: boolean
+   rainFix: boolean
++  /** PT-BR dubbing (`LARP_DUB`): off, on, dump or trace. */
++  dubbing: string
+   gpuCrashDiagnostics: boolean
+   dsInput: 'auto' | 'native' | 'sdl'
+   dsTriggers: boolean
+diff --git a/scripts/dub/dubtool.py b/scripts/dub/dubtool.py
+new file mode 100644
+index 0000000..f463db6
+--- /dev/null
++++ b/scripts/dub/dubtool.py
+@@ -0,0 +1,193 @@
++#!/usr/bin/env python3
++"""PT-BR dubbing helper for VODKA (docs/dubbing.md). Standard library only.
++
++  dubtool.py trace <trace-*.jsonl>         phase 0: how speech lines pair with voices
++  dubtool.py check <dub dir> [--max-stretch 1.25] [--todo todo.txt]
++                                           phases 1-3: what the pack covers and what will be cut
++"""
++
++import argparse
++import json
++import statistics
++import struct
++import sys
++from collections import Counter
++from pathlib import Path
++
++
++# ---------------------------------------------------------------- trace
++
++
++def trace(path: Path) -> int:
++    events = []
++    with path.open(encoding="utf-8") as f:
++        for n, line in enumerate(f, 1):
++            line = line.strip()
++            if not line:
++                continue
++            try:
++                events.append(json.loads(line))
++            except json.JSONDecodeError:
++                print(f"line {n}: not JSON, skipped", file=sys.stderr)
++    kinds = Counter(e.get("ev") for e in events)
++    print(f"{path.name}: {len(events)} events")
++    for k in ("line", "start", "first", "onset", "match", "end"):
++        print(f"  {k:6} {kinds.get(k, 0)}")
++
++    firsts = [e for e in events if e.get("ev") == "first"]
++    formats = Counter((e["codec"], e["channels"], e["rate"]) for e in firsts)
++    print("\nvoices by codec, channels, rate:")
++    for (codec, ch, rate), count in formats.most_common():
++        print(f"  {codec:5} {ch} ch {rate:6} Hz  {count}")
++
++    matches = [e for e in events if e.get("ev") == "match"]
++    lines = kinds.get("line", 0)
++    print(f"\nspeech lines paired with a voice: {len(matches)} of {lines}")
++    for order, count in Counter(m["order"] for m in matches).most_common():
++        delays = [m["delay_ms"] for m in matches if m["order"] == order]
++        print(
++            f"  {order:12} {count:5}  delay ms: median {statistics.median(delays):7.1f}"
++            f"  max {max(delays):7.1f}"
++        )
++    paired = {(m["codec"], m["owner"], m["index"]) for m in matches}
++    paired_formats = Counter(
++        (e["codec"], e["channels"]) for e in firsts if (e["codec"], e["owner"], e["index"]) in paired
++    )
++    if paired_formats:
++        print("  paired voices by codec and channels: " + ", ".join(
++            f"{c} {ch} ch: {n}" for (c, ch), n in paired_formats.most_common()))
++
++    ends = [e for e in events if e.get("ev") == "end"]
++    outcomes = Counter(e.get("outcome", "?") for e in ends)
++    print("\nvoice outcomes: " + ", ".join(f"{k} {v}" for k, v in outcomes.most_common()))
++    onsets = [e["ms"] for e in events if e.get("ev") == "onset"]
++    if onsets:
++        print(f"first sound after voice start, ms: median {statistics.median(onsets):.1f}  max {max(onsets):.1f}")
++
++    print("\nwhat to look at:")
++    if lines and len(matches) < 0.8 * lines:
++        print("  - fewer than 80% of lines paired: widen LARP_DUB_WINDOW_MS, or try LARP_DUB_SPEECH_CHANNELS=any")
++    if any(m["order"] == "voice_first" for m in matches):
++        print("  - some voices start before their line (prepare before play): expected, pairing handles both orders")
++    if not lines:
++        print("  - no speech lines: the speech hook is missing for this build (see the vodka log)")
++    reused = Counter((e["codec"], e["owner"], e["index"]) for e in events if e.get("ev") == "start")
++    if reused and kinds.get("end", 0) < 0.5 * sum(reused.values()):
++        print("  - voices restart without stopping: one stream may carry several lines")
++    return 0
++
++
++# ---------------------------------------------------------------- check
++
++
++def wav_info(path: Path):
++    """(rate, channels, frames) of a PCM or float WAVE file."""
++    data = path.read_bytes()
++    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
++        raise ValueError("not a RIFF/WAVE file")
++    at, fmt, frames = 12, None, None
++    while at + 8 <= len(data):
++        cid, size = data[at:at + 4], struct.unpack_from("<I", data, at + 4)[0]
++        body = data[at + 8:at + 8 + size]
++        if cid == b"fmt ":
++            tag, channels, rate = struct.unpack_from("<HHI", body, 0)
++            bits = struct.unpack_from("<H", body, 14)[0]
++            if tag == 0xFFFE and len(body) >= 26:
++                tag = struct.unpack_from("<H", body, 24)[0]
++            if (tag, bits) not in {(1, 8), (1, 16), (1, 24), (1, 32), (3, 32)}:
++                raise ValueError(f"unsupported format {tag} with {bits} bits")
++            fmt = (rate, channels, bits)
++        elif cid == b"data":
++            frames = len(body)
++        at += 8 + size + (size & 1)
++    if fmt is None or frames is None:
++        raise ValueError("no fmt or data chunk")
++    rate, channels, bits = fmt
++    return rate, channels, frames // (channels * bits // 8)
++
++
++def read_manifest(path: Path):
++    rows = {}
++    for line in path.read_text(encoding="utf-8").splitlines():
++        f = line.split("\t")
++        if len(f) < 8 or f[0] == "id" or line.startswith("#"):
++            continue
++        try:
++            row = {"id": f[0], "rate": int(f[2]), "channels": int(f[3]), "frames": int(f[4]),
++                   "context": f[5], "other": f[6]}
++        except ValueError:
++            continue
++        old = rows.get(row["id"])
++        if old is None or row["frames"] > old["frames"]:
++            rows[row["id"]] = row
++    return rows
++
++
++def check(folder: Path, max_stretch: float, todo: Path | None) -> int:
++    manifest = folder / "manifest.tsv"
++    if not manifest.exists():
++        print(f"{manifest}: missing (run the game with LARP_DUB=dump first)")
++        return 1
++    rows = read_manifest(manifest)
++    ptbr = folder / "ptbr"
++    files = {p.stem: p for p in ptbr.glob("*.wav")} if ptbr.is_dir() else {}
++    missing, bad, fits, stretched, cut = [], [], [], [], []
++    for row in rows.values():
++        path = files.get(row["id"])
++        if path is None:
++            missing.append(row)
++            continue
++        try:
++            rate, channels, frames = wav_info(path)
++        except (ValueError, struct.error) as e:
++            bad.append((row["id"], str(e)))
++            continue
++        english = row["frames"] / row["rate"]
++        portuguese = frames / rate
++        ratio = portuguese / english if english else float("inf")
++        entry = (row["id"], english, portuguese, ratio)
++        if ratio <= 1.01:
++            fits.append(entry)
++        elif ratio <= max_stretch:
++            stretched.append(entry)
++        else:
++            cut.append(entry)
++    extra = sorted(set(files) - set(rows))
++
++    total = len(rows)
++    done = total - len(missing)
++    print(f"{folder}: {total} English lines, {done} with Portuguese ({100 * done / max(total, 1):.1f}%)")
++    print(f"  fit as they are        {len(fits)}")
++    print(f"  sped up (<= {max_stretch:.2f}x)    {len(stretched)}")
++    print(f"  too long, end cut      {len(cut)}")
++    print(f"  unreadable             {len(bad)}")
++    print(f"  files not in manifest  {len(extra)}")
++    for line_id, english, portuguese, ratio in sorted(cut, key=lambda e: -e[3])[:20]:
++        print(f"    cut  {line_id}: {portuguese:.2f}s for {english:.2f}s ({ratio:.2f}x)")
++    for line_id, error in bad[:20]:
++        print(f"    bad  {line_id}: {error}")
++    for line_id in extra[:20]:
++        print(f"    extra {line_id}.wav")
++    if todo is not None:
++        todo.write_text("".join(f"{r['id']}\n" for r in missing), encoding="utf-8")
++        print(f"  {len(missing)} lines still to translate listed in {todo}")
++    return 0 if not bad else 2
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    sub = parser.add_subparsers(dest="command", required=True)
++    t = sub.add_parser("trace", help="summarize a phase 0 trace log")
++    t.add_argument("log", type=Path)
++    c = sub.add_parser("check", help="check a dubbing folder")
++    c.add_argument("folder", type=Path)
++    c.add_argument("--max-stretch", type=float, default=1.25)
++    c.add_argument("--todo", type=Path, help="write the ids without a Portuguese file here")
++    args = parser.parse_args()
++    if args.command == "trace":
++        return trace(args.log)
++    return check(args.folder, args.max_stretch, args.todo)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
