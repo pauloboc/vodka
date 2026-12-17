@@ -115,6 +115,7 @@ This folder sits inside the VODKA checkout but outside its version control. Only
 | `log` | `LARP_DUB_LOG` | `info` | `debug` logs each line and each file loaded |
 | `trace` | `LARP_DUB_TRACE` | `0` | `1` also writes the trace in the other modes |
 | `speech_channels` | `LARP_DUB_SPEECH_CHANNELS` | `mono` | `any` also matches stereo voices to speech lines |
+| `mute` | `LARP_DUB_MUTE` | none | `opus`, `xma` or both: silences every voice of that decoder. A test only: play a scene with dialogue and hear whether it goes quiet |
 | `window_ms` | `LARP_DUB_WINDOW_MS` | `400` | Longest gap between a speech line and its voice for them to be matched |
 | `dump_all` | `LARP_DUB_DUMP_ALL` | `0` | `1` also saves unnamed voices |
 | `dump_min_ms` | `LARP_DUB_DUMP_MIN_MS` | `0` | Voices shorter than this are not saved in dump |

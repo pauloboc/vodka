@@ -8,6 +8,7 @@
 //! | `log` | `LARP_DUB_LOG` | `debug`: every line and loaded file in `vodka-dub.log` | `info` |
 //! | `trace` | `LARP_DUB_TRACE` | `1`: also write the trace log outside `trace` mode | `0` |
 //! | `codecs` | `LARP_DUB_CODECS` | `opus` (the mod sees no other decoder) | `opus,xma` |
+//! | `mute` | `LARP_DUB_MUTE` | `opus`, `xma` or both: silence every voice of that decoder, to hear which one plays the dialogue | none |
 //! | `speech_channels` | `LARP_DUB_SPEECH_CHANNELS` | `mono` or `any`: voices matched to speech lines | `mono` |
 //! | `window_ms` | `LARP_DUB_WINDOW_MS` | how far apart a speech line and its voice may start | `400` |
 //! | `dump_all` | `LARP_DUB_DUMP_ALL` | `1`: dump voices with no speech line too | `0` |
@@ -66,6 +67,9 @@ pub struct Config {
     pub trace: bool,
     pub opus: bool,
     pub xma: bool,
+    /// Decoders whose voices are all silenced (a test of where dialogue plays).
+    pub mute_opus: bool,
+    pub mute_xma: bool,
     /// Only mono voices are matched to speech lines (dialogue is mono).
     pub mono_speech: bool,
     pub window: Duration,
@@ -99,12 +103,15 @@ impl Config {
         let mode = Mode::parse(var("LARP_DUB").as_deref());
         let codecs = var("LARP_DUB_CODECS").unwrap_or_else(|| "opus,xma".into()).to_ascii_lowercase();
         let all = codecs.trim() == "all";
+        let mute = var("LARP_DUB_MUTE").unwrap_or_default().to_ascii_lowercase();
         Self {
             mode,
             dir: var("LARP_DUB_DIR").map(PathBuf::from).unwrap_or(default_dir),
             trace: mode == Mode::Trace || var("LARP_DUB_TRACE").is_some_and(|v| v.trim() == "1"),
             opus: all || codecs.contains("opus"),
             xma: all || codecs.contains("xma"),
+            mute_opus: mute.contains("opus"),
+            mute_xma: mute.contains("xma"),
             mono_speech: !var("LARP_DUB_SPEECH_CHANNELS").is_some_and(|v| v.trim().eq_ignore_ascii_case("any")),
             window: Duration::from_millis(number(&var, "LARP_DUB_WINDOW_MS", 400, 10, 10_000)),
             dump_all: var("LARP_DUB_DUMP_ALL").is_some_and(|v| v.trim() == "1"),
@@ -123,6 +130,14 @@ impl Config {
         match codec {
             super::Codec::Opus => self.opus,
             super::Codec::Xma => self.xma,
+        }
+    }
+
+    /// Whether every voice of this decoder is silenced.
+    pub fn muted(&self, codec: super::Codec) -> bool {
+        match codec {
+            super::Codec::Opus => self.mute_opus,
+            super::Codec::Xma => self.mute_xma,
         }
     }
 
@@ -229,5 +244,8 @@ mod tests {
         let c = config(&[("LARP_DUB", "trace"), ("LARP_DUB_CODECS", "xma"), ("LARP_DUB_SPEECH_CHANNELS", "any")]);
         assert!(c.trace && !c.opus && c.xma);
         assert!(c.speech_channels(2));
+        assert!(!c.muted(crate::dub::Codec::Opus));
+        let c = config(&[("LARP_DUB_MUTE", "XMA")]);
+        assert!(c.muted(crate::dub::Codec::Xma) && !c.muted(crate::dub::Codec::Opus));
     }
 }

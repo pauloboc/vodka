@@ -175,7 +175,7 @@ fn on_result(handle: usize, r: ApuResult) {
             let mut pcm = read_samples(output, frames, channels, planar);
             dub::voice_packet(voice, packet, 48_000, channels, Pcm::F32(&mut pcm));
             // Dump dubs the lines it already has too.
-            if matches!(dub::mode(), dub::Mode::Dub | dub::Mode::Dump) {
+            if matches!(dub::mode(), dub::Mode::Dub | dub::Mode::Dump) || dub::muted(dub::Codec::Opus) {
                 write_samples(output, &pcm, frames, channels, planar);
             }
         }

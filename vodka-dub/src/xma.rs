@@ -291,6 +291,8 @@ const SUBFRAME_SAMPLES: u64 = 128;
 
 enum Plan {
     English,
+    /// Silenced for good (`mute`).
+    Muted,
     /// Muted until the Portuguese audio is ready.
     Waiting(u32),
     Dubbing(u32, Arc<Vec<f32>>),
@@ -300,6 +302,7 @@ impl Plan {
     fn name(&self) -> &'static str {
         match self {
             Self::English => "english",
+            Self::Muted => "muted",
             Self::Waiting(_) => "waiting",
             Self::Dubbing(..) => "dubbed",
         }
@@ -494,7 +497,7 @@ fn start(index: u32) {
         if new {
             let name = match &line.plan {
                 Plan::Waiting(e) | Plan::Dubbing(e, _) => dub::line_name(*e),
-                Plan::English => String::new(),
+                Plan::English | Plan::Muted => String::new(),
             };
             e = e
                 .num("rate", shape.rate)
@@ -518,8 +521,8 @@ fn new_line(shape: &Shape, now: Instant) -> Line {
     }
     // Looping voices are music and ambience, never a line.
     let speech = shape.loops == 0 && !prints.is_empty();
-    let mut plan = Plan::English;
-    if speech && let Some(entry) = dub::line_for(&prints, shape.rate, shape.channels) {
+    let mut plan = if dub::muted(Codec::Xma) { Plan::Muted } else { Plan::English };
+    if speech && matches!(plan, Plan::English) && let Some(entry) = dub::line_for(&prints, shape.rate, shape.channels) {
         plan = match dub::line_audio(entry) {
             Ready::Now(audio) => Plan::Dubbing(entry, audio),
             Ready::Later => Plan::Waiting(entry),
@@ -646,7 +649,7 @@ fn scratch(index: u32) -> Option<(u32, usize)> {
 fn write_ahead(index: u32, chunk: &Chunk, line: &Line) {
     let audio = match &line.plan {
         Plan::Dubbing(_, audio) => Some(audio.as_slice()),
-        Plan::Waiting(_) => None,
+        Plan::Waiting(_) | Plan::Muted => None,
         Plan::English => return,
     };
     let blocks = chunk.shape.blocks as usize;

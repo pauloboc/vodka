@@ -337,6 +337,10 @@ fn finish(rt: &Runtime, id: VoiceId, mut voice: Voice) {
 /// may overwrite.
 pub fn voice_packet(id: VoiceId, packet: &[u8], rate: u32, channels: usize, mut pcm: Pcm<'_>) {
     let Some(rt) = runtime() else { return };
+    if rt.config.muted(id.codec) {
+        pcm.silence();
+        return;
+    }
     if channels == 0 || pcm.len() < channels || !rt.config.codec(id.codec) {
         return;
     }
@@ -445,6 +449,11 @@ pub fn line_name(entry: u32) -> String {
 /// How many frames a recognized line may stay muted waiting for its audio.
 pub fn wait_frames(rate: u32) -> u64 {
     runtime().map_or(0, |rt| (rt.config.wait.as_secs_f64() * f64::from(rate)) as u64)
+}
+
+/// Whether every voice of this decoder is silenced (`mute`).
+pub fn muted(codec: Codec) -> bool {
+    runtime().is_some_and(|rt| rt.config.muted(codec))
 }
 
 /// Whether voices of this codec and channel count are saved for translation.
