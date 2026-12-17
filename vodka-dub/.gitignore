@@ -3,3 +3,4 @@
 /audio/ptbr/*
 !/audio/ptbr/.gitkeep
 /audio/manifest.tsv
+/speech

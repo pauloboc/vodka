@@ -34,10 +34,12 @@ The `LARP_DUB` environment variable also sets the mode and wins over `dub.ini`. 
 
 ## Workflow
 
+Run the commands from this project folder. `<VODKA folder>` is where `vodka.exe` is (on another PC, its network path, such as `\\pc\share\vodka`).
+
 1. **Trace (once per game version).** Play a few minutes with conversations, cutscenes and a phone call. Then run:
 
    ```powershell
-   python scripts\dubtool.py trace mods\vodka-dub\trace\trace-<number>.jsonl
+   python scripts\dubtool.py trace <VODKA folder>\mods\vodka-dub\trace\trace-<number>.jsonl
    ```
 
    The summary shows whether speech lines are being matched to voices and whether a setting would help.
@@ -47,7 +49,7 @@ The `LARP_DUB` environment variable also sets the mode and wins over `dub.ini`. 
 3. **Pick the speech.** Most saved voices are effects and ambience. Rank them with a voice detector (`pip install silero-vad` first):
 
    ```powershell
-   python scripts\find-speech.py mods\vodka-dub\en --copy-to speech
+   python scripts\find-speech.py <VODKA folder>\mods\vodka-dub\en --copy-to speech
    ```
 
 4. **Translate.** For each `en\<id>.wav`, your system makes `ptbr\<id>.wav`.
@@ -58,7 +60,7 @@ The `LARP_DUB` environment variable also sets the mode and wins over `dub.ini`. 
 5. **Check the lines.**
 
    ```powershell
-   python scripts\dubtool.py check mods\vodka-dub --todo mods\vodka-dub\todo.txt
+   python scripts\dubtool.py check <VODKA folder>\mods\vodka-dub --todo <VODKA folder>\mods\vodka-dub\todo.txt
    ```
 
    Shows coverage, which lines will be sped up or cut, unreadable files and what is left to translate.

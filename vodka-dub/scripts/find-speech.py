@@ -7,14 +7,17 @@ game's dialogue is mono, and stereo voices with singing are radio music.
 
 Requires: pip install silero-vad   (it brings PyTorch)
 
-    python scripts/find-speech.py mods/vodka-dub/en
-    python scripts/find-speech.py mods/vodka-dub/en --copy-to speech --min-share 0.5
+The folder is the dump's en folder, in the VODKA install the game ran from:
+
+    python scripts/find-speech.py <VODKA folder>/mods/vodka-dub/en
+    python scripts/find-speech.py <VODKA folder>/mods/vodka-dub/en --copy-to speech --min-share 0.5
 """
 
 import argparse
 import os
 import shutil
 import sys
+import warnings
 import wave
 
 import numpy as np
@@ -55,12 +58,15 @@ def main():
     parser.add_argument("--stereo", action="store_true", help="also rank stereo files (music, mostly)")
     parser.add_argument("--copy-to", help="copy the files that pass to this folder")
     args = parser.parse_args()
+    if not os.path.isdir(args.folder):
+        sys.exit(f"no folder {args.folder}: give the dump's en folder, <VODKA folder>/mods/vodka-dub/en")
 
     try:
         import torch
         from silero_vad import get_speech_timestamps, load_silero_vad
     except ImportError:
         sys.exit("silero-vad is not installed: pip install silero-vad")
+    warnings.filterwarnings("ignore", category=FutureWarning)
     torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))
     model = load_silero_vad()
 
