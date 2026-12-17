@@ -4,8 +4,9 @@
 //! it: the game's executable (from VODKA's command line, `run <exe>`) gives
 //! the image size to look for among the loaded modules and the offsets of
 //! the import slots to take over. The speech line hook goes in as soon as
-//! the image appears, before the game runs; the decoder slots as soon as
-//! VODKA has bound them.
+//! the image appears, before the game runs; the decoder slots once VODKA
+//! has bound them (they point into a loaded module), and they are watched
+//! for a while in case they are bound again.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -105,11 +106,10 @@ pub fn attach() {
     speech::install(base, size);
     let Some(dequeue) = slots.dequeue else { return };
     let slot = base + dequeue as usize;
-    let bound = |v: usize| v != 0 && !(base..base + size).contains(&v);
     loop {
         // SAFETY: an aligned import slot of the mapped image.
         let value = unsafe { AtomicUsize::from_ptr(slot as *mut usize) }.load(Ordering::Acquire);
-        if bound(value) {
+        if bound(value, base) {
             break;
         }
         if start.elapsed() > PATIENCE {
@@ -118,7 +118,24 @@ pub fn attach() {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    tracing::info!(after_ms = start.elapsed().as_millis() as u64, "game: decoder imports bound");
     xapu::install(base, &slots);
+    // Should anything bind the slots again, take them back.
+    let watched = Instant::now();
+    while watched.elapsed() < WATCH {
+        std::thread::sleep(Duration::from_millis(250));
+        xapu::install(base, &slots);
+    }
+}
+
+/// How long the decoder slots are watched after they are taken over.
+const WATCH: Duration = Duration::from_secs(10 * 60);
+
+/// Whether an import slot holds a bound function: an address in a loaded
+/// module other than the game. Before binding, a slot holds the RVA of the
+/// import's name (or an ordinal), which is not such an address.
+fn bound(value: usize, game: usize) -> bool {
+    value != 0 && modules().into_iter().any(|(b, s)| b != game && (b..b + s).contains(&value))
 }
 
 #[cfg(test)]
@@ -130,6 +147,19 @@ mod tests {
         let args = ["vodka.exe", "run", "--strict", "F:\\Game\\game.exe", "--execute"].map(String::from);
         assert_eq!(exe_from_args(args.into_iter()), Some(PathBuf::from("F:\\Game\\game.exe")));
         assert_eq!(exe_from_args(["vodka.exe", "config"].map(String::from).into_iter()), None);
+    }
+
+    #[test]
+    fn only_addresses_in_other_modules_are_bound() {
+        // SAFETY: this process's own executable module.
+        let own = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as usize;
+        let function = windows_sys::Win32::Foundation::GetLastError as *const () as usize;
+        assert!(bound(function, own));
+        // An unbound slot: the RVA of the import's name.
+        assert!(!bound(0x0679_4A10, own));
+        assert!(!bound(0, own));
+        // An address in the game itself.
+        assert!(!bound(own + 0x1000, own));
     }
 
     #[test]

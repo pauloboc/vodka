@@ -13,7 +13,7 @@
 //! taken as interleaved.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use crate::dub::{self, Codec, Pcm, VoiceId};
@@ -57,7 +57,9 @@ impl Slots {
     }
 }
 
-/// Takes over the bound slots of a game image mapped at `base`.
+/// Takes over the bound slots of a game image mapped at `base`. Calling it
+/// again takes back any slot that was bound again since, and leaves the
+/// others alone.
 pub fn install(base: usize, slots: &Slots) {
     let hooks: [(&str, Option<u32>, usize, &AtomicUsize); 3] = [
         ("XApuConnect", slots.connect, connect as *const () as usize, &CONNECT),
@@ -66,26 +68,40 @@ pub fn install(base: usize, slots: &Slots) {
     ];
     for (name, rva, hook, original) in hooks {
         let Some(rva) = rva else {
-            tracing::warn!("xapu: the game imports no {name}");
+            if original.load(Ordering::Acquire) == 0 && !WARNED.swap(true, Ordering::AcqRel) {
+                tracing::warn!("xapu: the game imports no {name}");
+            }
             continue;
         };
         let slot = base + rva as usize;
         // The original first, so a call racing the swap finds it.
         // SAFETY: an aligned import slot of the game image.
         let bound = unsafe { AtomicUsize::from_ptr(slot as *mut usize) }.load(Ordering::Acquire);
+        if bound == hook || bound == 0 {
+            continue;
+        }
+        let again = original.load(Ordering::Acquire) != 0;
         original.store(bound, Ordering::Release);
         // SAFETY: as above.
         match unsafe { patch::swap_slot(slot, hook) } {
             Ok(previous) => {
-                if previous != bound {
+                if previous != bound && previous != hook {
                     original.store(previous, Ordering::Release);
                 }
-                tracing::info!("xapu: {name} taken over (slot title+{rva:#x})");
+                if again {
+                    tracing::warn!("xapu: {name} was bound again, taken back (slot title+{rva:#x})");
+                } else {
+                    tracing::info!("xapu: {name} taken over (slot title+{rva:#x})");
+                }
             }
             Err(e) => tracing::warn!("xapu: {name} not taken over: {e}"),
         }
     }
 }
+
+static WARNED: AtomicBool = AtomicBool::new(false);
+/// Whether a decoder result has passed through the mod yet, for the log.
+static SEEN: AtomicBool = AtomicBool::new(false);
 
 extern "system" fn connect(input: *const u8, output: *mut u8, handle: *mut usize) -> i32 {
     // SAFETY: the function the slot held.
@@ -168,6 +184,9 @@ fn on_result(handle: usize, r: ApuResult) {
     if !dub::active() {
         return;
     }
+    if !SEEN.swap(true, Ordering::Relaxed) {
+        tracing::info!(kind = r.kind, stream = r.stream, "xapu: first decoder result seen");
+    }
     let voice = VoiceId::opus(handle, r.stream);
     match r.kind {
         ACTIVATE | RESET if r.error == 0 => dub::voice_start(voice),
@@ -189,7 +208,8 @@ fn on_result(handle: usize, r: ApuResult) {
             };
             let mut pcm = read_samples(output, frames, channels, planar);
             dub::voice_packet(voice, packet, 48_000, channels, Pcm::F32(&mut pcm));
-            if dub::mode() == dub::Mode::Dub {
+            // Dump dubs the lines it already has too.
+            if matches!(dub::mode(), dub::Mode::Dub | dub::Mode::Dump) {
                 write_samples(output, &pcm, frames, channels, planar);
             }
         }
@@ -236,6 +256,27 @@ mod tests {
         assert_eq!((r.kind, r.stream, r.error, r.frames), (PROCESS, 7, 0, 960));
         assert_eq!((r.output, r.input, r.input_length), (0x1234_5678, 0xABCD, 40));
         assert_eq!(r.channels(), 2);
+    }
+
+    #[test]
+    fn takes_slots_back_when_bound_again() {
+        let slot = Box::leak(Box::new(AtomicUsize::new(0)));
+        let base = slot as *const AtomicUsize as usize;
+        let slots = Slots { dequeue: Some(0), connect: None, disconnect: None };
+        let hook = dequeue as *const () as usize;
+        // Not bound yet: left alone.
+        install(base, &slots);
+        assert_eq!(slot.load(Ordering::Acquire), 0);
+        slot.store(0x1111, Ordering::Release);
+        install(base, &slots);
+        assert_eq!((slot.load(Ordering::Acquire), DEQUEUE.load(Ordering::Acquire)), (hook, 0x1111));
+        // Already ours: nothing changes.
+        install(base, &slots);
+        assert_eq!(DEQUEUE.load(Ordering::Acquire), 0x1111);
+        // Bound again: taken back, calling on the new function.
+        slot.store(0x2222, Ordering::Release);
+        install(base, &slots);
+        assert_eq!((slot.load(Ordering::Acquire), DEQUEUE.load(Ordering::Acquire)), (hook, 0x2222));
     }
 
     #[test]
