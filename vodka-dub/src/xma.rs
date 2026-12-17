@@ -157,7 +157,7 @@ extern "system" fn submit(this: *mut c_void, command: u32, id: u64, frame: u32, 
     let original: Submit = unsafe { std::mem::transmute(SUBMIT.load(Ordering::Acquire)) };
     let ours = matches!(command, ENABLE_XMA | ENABLE_XMAS | DISABLE_XMA | DISABLE_XMAS | ADVANCE_XMA_READ)
         && ARRAY.load(Ordering::Acquire) != 0
-        && dub::active();
+        && dub::handles(Codec::Xma);
     // SAFETY: the command's data starts with these words.
     let word = |at: usize| (!data.is_null()).then(|| unsafe { data.add(at).read_unaligned() });
     if ours {

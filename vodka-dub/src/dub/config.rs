@@ -7,7 +7,7 @@
 //! | `dir` | `LARP_DUB_DIR` | the dubbing folder (`manifest.tsv`, `en/`, `ptbr/`, `trace/`) | `vodka-dub` beside the DLL |
 //! | `log` | `LARP_DUB_LOG` | `debug`: every line and loaded file in `vodka-dub.log` | `info` |
 //! | `trace` | `LARP_DUB_TRACE` | `1`: also write the trace log outside `trace` mode | `0` |
-//! | `codecs` | `LARP_DUB_CODECS` | `opus` (the mod sees no other decoder) | `opus,xma` |
+//! | `codecs` | `LARP_DUB_CODECS` | decoders handled: `opus` (the game's dialogue), `xma` (effects and ambience), or both | `opus` |
 //! | `mute` | `LARP_DUB_MUTE` | `opus`, `xma` or both: silence every voice of that decoder, to hear which one plays the dialogue | none |
 //! | `speech_channels` | `LARP_DUB_SPEECH_CHANNELS` | `mono` or `any`: voices matched to speech lines | `mono` |
 //! | `window_ms` | `LARP_DUB_WINDOW_MS` | how far apart a speech line and its voice may start | `400` |
@@ -101,7 +101,7 @@ impl Config {
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>, default_dir: PathBuf) -> Self {
         let var = |name: &str| lookup(name).filter(|v| !v.trim().is_empty());
         let mode = Mode::parse(var("LARP_DUB").as_deref());
-        let codecs = var("LARP_DUB_CODECS").unwrap_or_else(|| "opus,xma".into()).to_ascii_lowercase();
+        let codecs = var("LARP_DUB_CODECS").unwrap_or_else(|| "opus".into()).to_ascii_lowercase();
         let all = codecs.trim() == "all";
         let mute = var("LARP_DUB_MUTE").unwrap_or_default().to_ascii_lowercase();
         Self {
@@ -210,7 +210,7 @@ mod tests {
         let c = config(&[("LARP_DUB", "on"), ("LARP_DUB_MAX_STRETCH", "9"), ("LARP_DUB_WINDOW_MS", "250")]);
         assert_eq!(c.mode, Mode::Dub);
         assert!(!c.trace);
-        assert!(c.opus && c.xma && c.mono_speech);
+        assert!(c.opus && !c.xma && c.mono_speech);
         assert_eq!(c.max_stretch, 1.25);
         assert_eq!(c.window, Duration::from_millis(250));
         assert_eq!(c.cache_bytes, 384 << 20);

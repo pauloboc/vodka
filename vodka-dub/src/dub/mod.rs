@@ -452,6 +452,11 @@ pub fn wait_frames(rate: u32) -> u64 {
     runtime().map_or(0, |rt| (rt.config.wait.as_secs_f64() * f64::from(rate)) as u64)
 }
 
+/// Whether the mod handles this decoder's voices at all (`codecs`, or `mute`).
+pub fn handles(codec: Codec) -> bool {
+    runtime().is_some_and(|rt| rt.config.codec(codec) || rt.config.muted(codec))
+}
+
 /// Whether every voice of this decoder is silenced (`mute`).
 pub fn muted(codec: Codec) -> bool {
     runtime().is_some_and(|rt| rt.config.muted(codec))
