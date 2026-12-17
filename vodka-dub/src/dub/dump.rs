@@ -76,7 +76,15 @@ pub fn start(dir: &Path) {
     let folder = dir.to_path_buf();
     let spawned = std::thread::Builder::new().name("larp dub dump".into()).spawn(move || {
         while let Ok((entry, audio)) = rx.recv() {
-            let path = folder.join("en").join(format!("{}.wav", entry.id));
+            let en = folder.join("en");
+            // The folder may have been removed while the game runs.
+            if !en.is_dir()
+                && let Err(e) = std::fs::create_dir_all(&en)
+            {
+                tracing::warn!("dubbing: dump folder {}: {e}", en.display());
+                continue;
+            }
+            let path = en.join(format!("{}.wav", entry.id));
             if let Err(e) = wav::write(&path, &audio) {
                 tracing::warn!("dubbing: {}: {e}", path.display());
                 continue;
