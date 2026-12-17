@@ -61,45 +61,11 @@ impl Slots {
 /// again takes back any slot that was bound again since, and leaves the
 /// others alone.
 pub fn install(base: usize, slots: &Slots) {
-    let hooks: [(&str, Option<u32>, usize, &AtomicUsize); 3] = [
-        ("XApuConnect", slots.connect, connect as *const () as usize, &CONNECT),
-        ("XApuDisconnect", slots.disconnect, disconnect as *const () as usize, &DISCONNECT),
-        ("XApuDequeueResult", slots.dequeue, dequeue as *const () as usize, &DEQUEUE),
-    ];
-    for (name, rva, hook, original) in hooks {
-        let Some(rva) = rva else {
-            if original.load(Ordering::Acquire) == 0 && !WARNED.swap(true, Ordering::AcqRel) {
-                tracing::warn!("xapu: the game imports no {name}");
-            }
-            continue;
-        };
-        let slot = base + rva as usize;
-        // The original first, so a call racing the swap finds it.
-        // SAFETY: an aligned import slot of the game image.
-        let bound = unsafe { AtomicUsize::from_ptr(slot as *mut usize) }.load(Ordering::Acquire);
-        if bound == hook || bound == 0 {
-            continue;
-        }
-        let again = original.load(Ordering::Acquire) != 0;
-        original.store(bound, Ordering::Release);
-        // SAFETY: as above.
-        match unsafe { patch::swap_slot(slot, hook) } {
-            Ok(previous) => {
-                if previous != bound && previous != hook {
-                    original.store(previous, Ordering::Release);
-                }
-                if again {
-                    tracing::warn!("xapu: {name} was bound again, taken back (slot title+{rva:#x})");
-                } else {
-                    tracing::info!("xapu: {name} taken over (slot title+{rva:#x})");
-                }
-            }
-            Err(e) => tracing::warn!("xapu: {name} not taken over: {e}"),
-        }
-    }
+    patch::take_slot("xapu: XApuConnect", base, slots.connect, connect as *const () as usize, &CONNECT);
+    patch::take_slot("xapu: XApuDisconnect", base, slots.disconnect, disconnect as *const () as usize, &DISCONNECT);
+    patch::take_slot("xapu: XApuDequeueResult", base, slots.dequeue, dequeue as *const () as usize, &DEQUEUE);
 }
 
-static WARNED: AtomicBool = AtomicBool::new(false);
 /// Whether a decoder result has passed through the mod yet, for the log.
 static SEEN: AtomicBool = AtomicBool::new(false);
 

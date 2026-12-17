@@ -26,7 +26,7 @@ mod pack;
 mod resample;
 mod stretch;
 mod substitute;
-mod trace;
+pub(crate) mod trace;
 mod wav;
 
 use std::collections::HashMap;
@@ -397,6 +397,77 @@ pub fn voice_packet(id: VoiceId, packet: &[u8], rate: u32, channels: usize, mut 
     voice.position += frames;
     voice.packets += 1;
     voice.peak = voice.peak.max(peak);
+}
+
+// Voices recognized when they start (XMA): their encoded input is in memory
+// before the first sample is decoded, so the line is known up front and its
+// Portuguese audio is written ahead of the game's reads (`crate::xma`).
+
+/// A captured voice's samples, for the dump.
+pub type Capture = dump::Capture;
+
+/// The hash a voice's encoded input is known by.
+pub fn print(bytes: &[u8]) -> u64 {
+    fingerprint::hash(bytes)
+}
+
+/// The pack's line for a voice that starts with these prints, at this rate
+/// and channel count.
+pub fn line_for(prints: &[u64], rate: u32, channels: usize) -> Option<u32> {
+    let pack = runtime()?.pack.as_ref()?;
+    let &first = prints.first()?;
+    pack.first(first).iter().copied().find(|&i| {
+        let e = pack.entry(i);
+        e.rate == rate && e.channels == channels && prints.iter().enumerate().all(|(at, &p)| e.print_fits(at, p))
+    })
+}
+
+/// A recognized line's Portuguese audio.
+pub enum Ready {
+    Now(Arc<Vec<f32>>),
+    Later,
+    Never,
+}
+
+pub fn line_audio(entry: u32) -> Ready {
+    match loader::get(entry) {
+        loader::Load::Ready(audio) => Ready::Now(audio),
+        loader::Load::Loading => Ready::Later,
+        loader::Load::Failed => Ready::Never,
+    }
+}
+
+/// The id a line is saved and traced under.
+pub fn line_name(entry: u32) -> String {
+    runtime().and_then(|rt| rt.pack.as_ref()).map_or_else(String::new, |p| p.entry(entry).id.clone())
+}
+
+/// How many frames a recognized line may stay muted waiting for its audio.
+pub fn wait_frames(rate: u32) -> u64 {
+    runtime().map_or(0, |rt| (rt.config.wait.as_secs_f64() * f64::from(rate)) as u64)
+}
+
+/// Whether voices of this codec and channel count are saved for translation.
+pub fn dumping(codec: Codec, channels: usize) -> bool {
+    runtime().is_some_and(|rt| {
+        rt.config.mode == Mode::Dump && rt.config.codec(codec) && rt.config.speech_channels(channels)
+    })
+}
+
+pub fn new_capture(rate: u32, channels: usize) -> Capture {
+    let max = runtime().map_or(120, |rt| rt.config.max_capture.as_secs());
+    dump::Capture::new(rate, channels, max)
+}
+
+/// Saves a finished capture of a voice no speech line named; what became of
+/// it, for the trace.
+pub fn finish_capture(id: VoiceId, capture: Capture, prints: &[u64]) -> &'static str {
+    let Some(rt) = runtime() else { return "off" };
+    dump::finish(id, capture, prints, None, true, rt.config.dump_min)
+}
+
+pub fn to_i16(sample: f32) -> i16 {
+    wav::to_i16(sample)
 }
 
 #[cfg(test)]

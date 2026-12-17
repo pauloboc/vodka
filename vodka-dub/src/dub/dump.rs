@@ -128,7 +128,11 @@ pub fn finish(
     if (frames as f64) < min.as_secs_f64() * f64::from(capture.rate) {
         return "short";
     }
-    let line_id = line_id(names, prints);
+    let line_id = match (id.codec, names) {
+        // XMA voices are never named; their prints are input packet hashes.
+        (super::Codec::Xma, None) => format!("x-{:016x}", fingerprint::combine(prints)),
+        _ => line_id(names, prints),
+    };
     {
         let mut saved = writer.saved.lock().unwrap_or_else(|e| e.into_inner());
         if saved.get(&line_id).is_some_and(|&f| f >= frames) {

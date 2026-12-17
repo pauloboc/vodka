@@ -16,7 +16,7 @@ use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleInformation, MODULEINFO};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::{pe, speech, xapu};
+use crate::{pe, speech, xapu, xma};
 
 /// How long the mod waits for the game.
 const PATIENCE: Duration = Duration::from_secs(15 * 60);
@@ -91,6 +91,10 @@ pub fn attach() {
     if slots.dequeue.is_none() {
         tracing::warn!("game: it imports no xapu.dll!XApuDequeueResult: no Opus voices to dub");
     }
+    let xma = xma::Slots::of(&image);
+    if xma.create.is_none() || xma.allocate.is_none() || xma.map_apu.is_none() {
+        tracing::warn!("game: it imports no AcpHal.dll XMA functions: no XMA voices to dub");
+    }
     let start = Instant::now();
     let (base, size) = loop {
         if let Some(found) = find(image.size_of_image as usize) {
@@ -104,12 +108,23 @@ pub fn attach() {
     };
     tracing::info!(base = format_args!("{base:#x}"), after_ms = start.elapsed().as_millis() as u64, "game: mapped");
     speech::install(base, size);
-    let Some(dequeue) = slots.dequeue else { return };
-    let slot = base + dequeue as usize;
+    // VODKA binds the slots one by one: wait for every one the mod uses, so
+    // none is taken while it still holds the import's name.
+    let wanted: Vec<u32> = [slots.dequeue, slots.connect, slots.disconnect]
+        .into_iter()
+        .chain([xma.create, xma.allocate, xma.map_apu, xma.alloc])
+        .flatten()
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
     loop {
-        // SAFETY: an aligned import slot of the mapped image.
-        let value = unsafe { AtomicUsize::from_ptr(slot as *mut usize) }.load(Ordering::Acquire);
-        if bound(value, base) {
+        let all = wanted.iter().all(|&rva| {
+            // SAFETY: an aligned import slot of the mapped image.
+            let value = unsafe { AtomicUsize::from_ptr((base + rva as usize) as *mut usize) }.load(Ordering::Acquire);
+            bound(value, base)
+        });
+        if all {
             break;
         }
         if start.elapsed() > PATIENCE {
@@ -120,11 +135,13 @@ pub fn attach() {
     }
     tracing::info!(after_ms = start.elapsed().as_millis() as u64, "game: decoder imports bound");
     xapu::install(base, &slots);
+    xma::install(base, &xma);
     // Should anything bind the slots again, take them back.
     let watched = Instant::now();
     while watched.elapsed() < WATCH {
         std::thread::sleep(Duration::from_millis(250));
         xapu::install(base, &slots);
+        xma::install(base, &xma);
     }
 }
 

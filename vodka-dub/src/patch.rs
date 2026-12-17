@@ -63,6 +63,37 @@ fn absolute_jump(to: usize) -> [u8; 14] {
 /// `target` is a function of the game whose first `entry.len()` bytes are
 /// whole instructions that no other code jumps into; no thread runs them
 /// while they are rewritten.
+/// Puts `hook` in the bound import slot at `base + rva`, keeping what it
+/// held in `original` (the function the hook calls on). Calling it again
+/// takes back a slot that was bound again since, and leaves one that holds
+/// the hook alone. A slot not bound yet (0) is left alone too.
+pub fn take_slot(name: &str, base: usize, rva: Option<u32>, hook: usize, original: &AtomicUsize) {
+    let Some(rva) = rva else { return };
+    let slot = base + rva as usize;
+    // SAFETY: an aligned import slot of the game image.
+    let bound = unsafe { AtomicUsize::from_ptr(slot as *mut usize) }.load(Ordering::Acquire);
+    if bound == hook || bound == 0 {
+        return;
+    }
+    let again = original.load(Ordering::Acquire) != 0;
+    // The original first, so a call racing the swap finds it.
+    original.store(bound, Ordering::Release);
+    // SAFETY: as above.
+    match unsafe { swap_slot(slot, hook) } {
+        Ok(previous) => {
+            if previous != bound && previous != hook {
+                original.store(previous, Ordering::Release);
+            }
+            if again {
+                tracing::warn!("{name} was bound again, taken back (slot title+{rva:#x})");
+            } else {
+                tracing::info!("{name} taken over (slot title+{rva:#x})");
+            }
+        }
+        Err(e) => tracing::warn!("{name} not taken over: {e}"),
+    }
+}
+
 pub unsafe fn detour_with(target: usize, entry: &[u8], hook: usize, original: &AtomicUsize) -> Result<(), String> {
     if !(5..=16).contains(&entry.len()) {
         return Err("entry must be 5 to 16 bytes".into());
