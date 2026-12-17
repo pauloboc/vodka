@@ -11,6 +11,7 @@
 //! | `speech_channels` | `LARP_DUB_SPEECH_CHANNELS` | `mono` or `any`: voices matched to speech lines | `mono` |
 //! | `window_ms` | `LARP_DUB_WINDOW_MS` | how far apart a speech line and its voice may start | `400` |
 //! | `dump_all` | `LARP_DUB_DUMP_ALL` | `1`: dump voices with no speech line too | `0` |
+//! | `dump_min_ms` | `LARP_DUB_DUMP_MIN_MS` | shorter voices are not dumped | `0` |
 //! | `prints` | `LARP_DUB_PRINTS` | sounding packets fingerprinted per line | `8` |
 //! | `max_stretch` | `LARP_DUB_MAX_STRETCH` | the most a longer Portuguese line is sped up | `1.25` |
 //! | `wait_ms` | `LARP_DUB_WAIT_MS` | how long a line stays muted waiting for its audio | `150` |
@@ -69,6 +70,8 @@ pub struct Config {
     pub mono_speech: bool,
     pub window: Duration,
     pub dump_all: bool,
+    /// Voices shorter than this are not dumped.
+    pub dump_min: Duration,
     pub prints: usize,
     pub max_stretch: f64,
     pub wait: Duration,
@@ -105,6 +108,7 @@ impl Config {
             mono_speech: !var("LARP_DUB_SPEECH_CHANNELS").is_some_and(|v| v.trim().eq_ignore_ascii_case("any")),
             window: Duration::from_millis(number(&var, "LARP_DUB_WINDOW_MS", 400, 10, 10_000)),
             dump_all: var("LARP_DUB_DUMP_ALL").is_some_and(|v| v.trim() == "1"),
+            dump_min: Duration::from_millis(number(&var, "LARP_DUB_DUMP_MIN_MS", 0, 0, 60_000)),
             prints: number(&var, "LARP_DUB_PRINTS", 8, 1, 64),
             max_stretch: number(&var, "LARP_DUB_MAX_STRETCH", 1.25, 1.0, 2.0),
             wait: Duration::from_millis(number(&var, "LARP_DUB_WAIT_MS", 150, 0, 2_000)),
@@ -195,6 +199,9 @@ mod tests {
         assert_eq!(c.max_stretch, 1.25);
         assert_eq!(c.window, Duration::from_millis(250));
         assert_eq!(c.cache_bytes, 384 << 20);
+        assert_eq!(c.dump_min, Duration::ZERO);
+        let c = config(&[("LARP_DUB_DUMP_MIN_MS", "1000")]);
+        assert_eq!(c.dump_min, Duration::from_secs(1));
     }
 
     #[test]

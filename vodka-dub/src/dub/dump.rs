@@ -102,6 +102,7 @@ pub fn finish(
     prints: &[u64],
     names: Option<&Names>,
     dump_all: bool,
+    min: std::time::Duration,
 ) -> &'static str {
     let Some(writer) = WRITER.get() else {
         return "no_writer";
@@ -116,6 +117,9 @@ pub fn finish(
         return "unnamed";
     }
     let frames = (capture.samples.len() / capture.channels) as u64;
+    if (frames as f64) < min.as_secs_f64() * f64::from(capture.rate) {
+        return "short";
+    }
     let line_id = line_id(names, prints);
     {
         let mut saved = writer.saved.lock().unwrap_or_else(|e| e.into_inner());

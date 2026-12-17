@@ -76,7 +76,7 @@ The `LARP_DUB` environment variable also sets the mode and wins over `dub.ini`. 
 
 ## Building the mod for distribution
 
-Requires Rust (`rust-toolchain.toml` pins the version) and Visual Studio with **Desktop development with C++** and the Windows SDK. The script loads the Visual Studio environment itself.
+Requires Rust (`rust-toolchain.toml` pins the version) and Visual Studio with **Desktop development with C++** and the Windows SDK. Rust finds the MSVC linker by itself; no Developer PowerShell is needed.
 
 1. Put the translated lines in `audio\ptbr\<id>.wav` and the dump's `manifest.tsv` in `audio\manifest.tsv`.
 2. Double-click `build-mod.bat`, or run:
@@ -116,6 +116,7 @@ This folder sits inside the VODKA checkout but outside its version control. Only
 | `speech_channels` | `LARP_DUB_SPEECH_CHANNELS` | `mono` | `any` also matches stereo voices to speech lines |
 | `window_ms` | `LARP_DUB_WINDOW_MS` | `400` | Longest gap between a speech line and its voice for them to be matched |
 | `dump_all` | `LARP_DUB_DUMP_ALL` | `0` | `1` also saves unnamed voices |
+| `dump_min_ms` | `LARP_DUB_DUMP_MIN_MS` | `0` | Voices shorter than this are not saved in dump |
 | `prints` | `LARP_DUB_PRINTS` | `8` | Sounding packets used to recognise each line |
 | `max_stretch` | `LARP_DUB_MAX_STRETCH` | `1.25` | Most a long line is sped up |
 | `wait_ms` | `LARP_DUB_WAIT_MS` | `150` | How long a line stays silent waiting for its audio |

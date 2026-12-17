@@ -307,7 +307,9 @@ fn finish(rt: &Runtime, id: VoiceId, mut voice: Voice) {
     let outcome = match voice.capture.take() {
         // Already translated: nothing to save.
         Some(_) if voice.sub.replaced() => voice.sub.name(),
-        Some(capture) => dump::finish(id, capture, &voice.prints, names.as_ref(), rt.config.dump_all),
+        Some(capture) => {
+            dump::finish(id, capture, &voice.prints, names.as_ref(), rt.config.dump_all, rt.config.dump_min)
+        }
         None => voice.sub.name(),
     };
     correlate::forget(id);
