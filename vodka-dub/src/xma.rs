@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use crate::dub::trace::{self, Event};
 use crate::dub::{self, Codec, Pcm, Ready, VoiceId};
-use crate::patch;
+use crate::{patch, xma_frames};
 use crate::pe::Image;
 
 pub const DLL: &str = "AcpHal.dll";
@@ -222,8 +222,10 @@ struct Shape {
     packets: u32,
     /// Both inputs' addresses.
     inputs: [u32; 2],
-    /// Where decoding starts in the input, in bits.
+    /// Where decoding starts in the input, in bits, and the subframes
+    /// (128 samples) it skips there.
     read_bit: u32,
+    skip: u32,
     ring: u32,
 }
 
@@ -247,6 +249,7 @@ impl Shape {
             packets: if valid == 0 { 0 } else { packets },
             inputs: [w[5] & !0x7ff, w[6] & !0x7ff],
             read_bit: w[2] & READ_BITS,
+            skip: (w[1] >> 24) & 7,
             ring: w[7],
         }
     }
@@ -265,16 +268,26 @@ fn host(apu: u32) -> usize {
 
 // Lines.
 //
-// The game does not play a sound in one enable: it has a ring's worth
-// decoded (about 90 ms), takes it, disables the context and soon enables one
-// again, often another, at the read position where the last chunk stopped.
-// A line is the chain of those chunks: one input, its read position moving
-// on, no long pause.
+// The game does not play a sound in one enable. Every mixer tick (about
+// 16 ms) it enables a context at the next read position of the input,
+// takes a ring's worth (about 90 ms) and disables it; of that it uses about
+// one frame (512 samples), and the next chunk starts one frame on, with the
+// subframes to skip at the start (word 1) for the samples in between. After
+// a start it may enable several chunks at once, a frame apart, and a sound
+// played twice at once gives two chunks at each position.
+//
+// A line is every chunk of one input while it keeps coming: each chunk's
+// place in the line comes from the frames between the line's first read
+// position and its own, so chunks out of order or twice over still land in
+// the right place. The other input buffer goes on from where the first ends.
 
 /// How long a line may go without a chunk before it is over.
 const GAP: Duration = Duration::from_millis(1500);
-/// How far past where the last chunk stopped decoding the next may start.
+/// How far past where decoding stood a chunk may start and still belong.
 const SLACK_BITS: u32 = (PACKET_BYTES * 8) as u32;
+/// A frame's size in bits when counting fails: an estimate, traced as such.
+const FRAME_BITS_GUESS: u64 = 740;
+const SUBFRAME_SAMPLES: u64 = 128;
 
 enum Plan {
     English,
@@ -293,42 +306,106 @@ impl Plan {
     }
 }
 
+/// One input buffer of a line: from `bit` (skipping `skip` subframes) on,
+/// it holds the line from frame `at` (per channel).
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    input: u32,
+    packets: u32,
+    bit: u32,
+    skip: u32,
+    at: u64,
+    /// The furthest frame start counted, and frames to it from `bit`.
+    counted: (u32, u64),
+}
+
+impl Segment {
+    fn new(shape: &Shape, at: u64) -> Self {
+        Self { input: shape.input, packets: shape.packets, bit: shape.read_bit, skip: shape.skip, at, counted: (shape.read_bit, 0) }
+    }
+
+    /// Where a chunk starting at `bit` (skipping `skip`) is in the line,
+    /// and whether the frames were counted rather than guessed.
+    fn place(&mut self, bit: u32, skip: u32) -> (u64, bool) {
+        let (from, before) = if bit >= self.counted.0 { self.counted } else { (self.bit, 0) };
+        let at = host(self.input);
+        let counted = (at != 0 || bit == from)
+            .then(|| {
+                if bit == from {
+                    return Some(0);
+                }
+                // SAFETY: the input the game named, `packets` whole packets in VODKA's heap.
+                let buf = unsafe { std::slice::from_raw_parts(at as *const u8, self.packets as usize * PACKET_BYTES) };
+                xma_frames::between(buf, from, bit)
+            })
+            .flatten();
+        let (frames, exact) = match counted {
+            Some(n) => {
+                if bit >= self.counted.0 {
+                    self.counted = (bit, before + n);
+                }
+                (before + n, true)
+            }
+            None => (before + (u64::from(bit - from) + FRAME_BITS_GUESS / 2) / FRAME_BITS_GUESS, false),
+        };
+        let samples = (self.at + frames * xma_frames::FRAME_SAMPLES + u64::from(skip) * SUBFRAME_SAMPLES)
+            .saturating_sub(u64::from(self.skip) * SUBFRAME_SAMPLES);
+        (samples, exact)
+    }
+}
+
 struct Line {
     rate: u32,
     channels: usize,
-    /// Both inputs of its last chunk, and the one decoding started from.
+    /// Both inputs of its last chunk.
     inputs: [u32; 2],
-    input: u32,
-    /// Read positions: where its first and last chunks started, and where
-    /// decoding stood when the last one was disabled.
+    segment: Segment,
+    /// The furthest a chunk started, in bits of the segment's input (and
+    /// where decoding stood at its end), and in frames of the line.
+    max_bit: u32,
+    max_at: u64,
     start_bit: u32,
-    last_bit: u32,
-    end_bit: u32,
     prints: Vec<u64>,
-    /// Samples (all channels) the game has taken, every chunk.
-    taken: u64,
+    /// Frames (per channel) captured so far.
+    written: u64,
     capture: Option<dub::Capture>,
     plan: Plan,
     chunks: u32,
+    guessed: u32,
     first: Instant,
     last: Instant,
-    /// The context its current chunk plays on.
-    playing: Option<u32>,
+    /// Its chunks playing now.
+    playing: u32,
 }
 
 impl Line {
-    /// Whether a chunk about to start goes on from this line.
-    fn continued_by(&self, shape: &Shape, now: Instant) -> bool {
-        let moved_on = if shape.input == self.input {
-            shape.read_bit > self.last_bit && shape.read_bit <= self.end_bit.saturating_add(SLACK_BITS)
+    /// Whether a chunk about to start belongs to this line.
+    fn takes(&self, shape: &Shape, now: Instant) -> bool {
+        let fits = if shape.input == self.segment.input {
+            shape.read_bit >= self.segment.bit && shape.read_bit <= self.max_bit.saturating_add(SLACK_BITS)
         } else {
-            // The other input buffer: its read position starts over.
+            // On to the other input buffer.
             self.inputs.contains(&shape.input)
         };
-        self.playing.is_none()
-            && now.saturating_duration_since(self.last) < GAP
+        (self.playing > 0 || now.saturating_duration_since(self.last) < GAP)
             && (self.rate, self.channels) == (shape.rate, shape.channels)
-            && moved_on
+            && fits
+    }
+
+    /// A chunk of this line starts: its place in the line.
+    fn place(&mut self, shape: &Shape) -> (u64, bool) {
+        if shape.input != self.segment.input {
+            // The first buffer was used up about a frame past its last chunk.
+            self.segment = Segment::new(shape, self.max_at + xma_frames::FRAME_SAMPLES);
+            self.max_bit = shape.read_bit;
+        }
+        let placed = self.segment.place(shape.read_bit, shape.skip);
+        self.max_bit = self.max_bit.max(shape.read_bit);
+        self.max_at = self.max_at.max(placed.0);
+        self.inputs = shape.inputs;
+        self.chunks += 1;
+        self.guessed += u32::from(!placed.1);
+        placed
     }
 }
 
@@ -336,12 +413,22 @@ impl Line {
 struct Chunk {
     line: u64,
     shape: Shape,
+    /// Its first sample's place in the line, frames per channel.
+    at: u64,
     /// The game's ring.
     ring: usize,
     /// The scratch ring VODKA decodes into while the chunk is redirected.
     scratch: Option<(u32, usize)>,
+    /// Samples (all channels) the game has taken.
     taken: u64,
     since: Instant,
+}
+
+impl Chunk {
+    /// Where the next sample the game reads is in the line, in samples.
+    fn position(&self) -> usize {
+        (self.at * self.shape.channels as u64 + self.taken) as usize
+    }
 }
 
 #[derive(Default)]
@@ -375,7 +462,8 @@ fn start(index: u32) {
     if shape.blocks == 0 || ring == 0 || shape.packets == 0 {
         return;
     }
-    let found = st.lines.iter().filter(|(_, l)| l.continued_by(&shape, now)).max_by_key(|(_, l)| l.last).map(|(&id, _)| id);
+    // The line that has played longest, if several could take it.
+    let found = st.lines.iter().filter(|(_, l)| l.takes(&shape, now)).min_by_key(|(_, l)| l.first).map(|(&id, _)| id);
     let (id, new) = match found {
         Some(id) => (id, false),
         None => {
@@ -385,13 +473,10 @@ fn start(index: u32) {
         }
     };
     let Some(line) = st.lines.get_mut(&id) else { return };
-    line.playing = Some(index);
-    line.chunks += 1;
-    line.last_bit = shape.read_bit;
-    line.input = shape.input;
-    line.inputs = shape.inputs;
+    let (at, exact) = line.place(&shape);
+    line.playing += 1;
     line.last = now;
-    let mut chunk = Chunk { line: id, shape, ring, scratch: None, taken: 0, since: now };
+    let mut chunk = Chunk { line: id, shape, at, ring, scratch: None, taken: 0, since: now };
     if !matches!(line.plan, Plan::English) {
         redirect(index, &mut chunk, line);
     }
@@ -401,10 +486,11 @@ fn start(index: u32) {
             .num("line", id)
             .str("new", if new { "1" } else { "0" })
             .num("read_bit", shape.read_bit)
+            .num("skip", shape.skip)
             .str("input", &format!("{:08x}", shape.input))
             .num("packets", shape.packets)
-            .num("blocks", shape.blocks)
-            .num("at", line.taken / line.channels as u64);
+            .num("at", at)
+            .str("exact", if exact { "1" } else { "0" });
         if new {
             let name = match &line.plan {
                 Plan::Waiting(e) | Plan::Dubbing(e, _) => dub::line_name(*e),
@@ -414,6 +500,7 @@ fn start(index: u32) {
                 .num("rate", shape.rate)
                 .num("channels", shape.channels)
                 .num("loops", shape.loops)
+                .num("blocks", shape.blocks)
                 .str("words", &words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "))
                 .str("prints", &prints_text(&line.prints))
                 .str("plan", line.plan.name())
@@ -445,24 +532,26 @@ fn new_line(shape: &Shape, now: Instant) -> Line {
         rate: shape.rate,
         channels: shape.channels,
         inputs: shape.inputs,
-        input: shape.input,
+        segment: Segment::new(shape, 0),
+        max_bit: shape.read_bit,
+        max_at: 0,
         start_bit: shape.read_bit,
-        last_bit: shape.read_bit,
-        end_bit: shape.read_bit,
         prints,
-        taken: 0,
+        written: 0,
         capture,
         plan,
         chunks: 0,
+        guessed: 0,
         first: now,
         last: now,
-        playing: None,
+        playing: 0,
     }
 }
 
 /// What a line is known by: hashes of the input packets from its first read
 /// position on (the game's own file bytes), and that position's bit within
-/// its packet. Where the input lies in memory does not count.
+/// its packet and the subframes skipped there. Where the input lies in
+/// memory does not count.
 fn prints(shape: &Shape) -> Vec<u64> {
     let at = host(shape.input);
     if at == 0 {
@@ -478,7 +567,7 @@ fn prints(shape: &Shape) -> Vec<u64> {
         })
         .collect();
     if !prints.is_empty() {
-        prints.push(u64::from(shape.read_bit % packet_bits));
+        prints.push(u64::from(shape.read_bit % packet_bits) | u64::from(shape.skip) << 32);
     }
     prints
 }
@@ -564,7 +653,7 @@ fn write_ahead(index: u32, chunk: &Chunk, line: &Line) {
     let read = (get(index, 9) & 31) as usize % blocks;
     // SAFETY: the game's ring, `blocks` blocks of VODKA's heap.
     let ring = unsafe { std::slice::from_raw_parts_mut(chunk.ring as *mut u8, blocks * BLOCK_BYTES) };
-    fill(ring, read, line.taken as usize, audio);
+    fill(ring, read, chunk.position(), audio);
 }
 
 /// Fills a ring from block `read` on with `audio` from sample `taken`.
@@ -582,12 +671,13 @@ fn fill(ring: &mut [u8], read: usize, taken: usize, audio: Option<&[f32]>) {
 }
 
 /// The game took `blocks` blocks (before VODKA moves its read block on):
-/// those are the English samples, kept for the dump.
+/// the English samples, kept for the dump where the line has none yet.
 fn taken(index: u32, blocks: u32) {
     let mut guard = state();
     let st = &mut *guard;
     let Some(chunk) = st.chunks.get(&index) else { return };
-    let Some(capture) = st.lines.get_mut(&chunk.line).and_then(|l| l.capture.as_mut()) else { return };
+    let Some(line) = st.lines.get_mut(&chunk.line) else { return };
+    let Some(capture) = &mut line.capture else { return };
     let size = chunk.shape.blocks as usize;
     let count = (blocks as usize).min(size);
     let read = (get(index, 9) & 31) as usize % size;
@@ -598,7 +688,26 @@ fn taken(index: u32, blocks: u32) {
         let bytes = unsafe { std::slice::from_raw_parts((chunk.ring + block * BLOCK_BYTES) as *const u8, BLOCK_BYTES) };
         samples.extend(bytes.as_chunks::<2>().0.iter().map(|&b| i16::from_le_bytes(b)));
     }
-    capture.push(&Pcm::I16(&mut samples));
+    let channels = line.channels;
+    let from = chunk.position() / channels;
+    if let Some(mut new) = past(&samples, from as u64, line.written, channels) {
+        line.written += (new.len() / channels) as u64;
+        capture.push(&Pcm::I16(&mut new));
+    }
+}
+
+/// The part of `samples` (starting at frame `from` of the line) past frame
+/// `written`, after silence for any gap.
+fn past(samples: &[i16], from: u64, written: u64, channels: usize) -> Option<Vec<i16>> {
+    let frames = (samples.len() / channels) as u64;
+    if from + frames <= written {
+        return None;
+    }
+    let gap = from.saturating_sub(written) as usize * channels;
+    let skip = written.saturating_sub(from) as usize * channels;
+    let mut out = vec![0i16; gap];
+    out.extend_from_slice(&samples[skip..]);
+    Some(out)
 }
 
 /// VODKA moved the read block on (and may have refilled the ring).
@@ -607,13 +716,11 @@ fn advanced(index: u32, blocks: u32) {
     let st = &mut *guard;
     let Some(chunk) = st.chunks.get_mut(&index) else { return };
     let Some(line) = st.lines.get_mut(&chunk.line) else { return };
-    let samples = u64::from(blocks) * BLOCK_SAMPLES as u64;
-    chunk.taken += samples;
-    line.taken += samples;
+    chunk.taken += u64::from(blocks) * BLOCK_SAMPLES as u64;
     if let Plan::Waiting(entry) = line.plan {
         match dub::line_audio(entry) {
             Ready::Now(audio) => line.plan = Plan::Dubbing(entry, audio),
-            Ready::Later if line.taken / line.channels as u64 <= dub::wait_frames(line.rate) => {}
+            Ready::Later if (chunk.position() / line.channels) as u64 <= dub::wait_frames(line.rate) => {}
             _ => {
                 tracing::debug!(index, id = %dub::line_name(entry), "xma: line not ready in time, kept in English");
                 line.plan = Plan::English;
@@ -637,10 +744,10 @@ fn end_chunk(lines: &mut HashMap<u64, Line>, index: u32, mut chunk: Chunk, resta
     restore(index, &mut chunk);
     let read_bit = get(index, 2) & READ_BITS;
     if let Some(line) = lines.get_mut(&chunk.line) {
-        if line.playing == Some(index) {
-            line.playing = None;
+        line.playing = line.playing.saturating_sub(1);
+        if chunk.shape.input == line.segment.input {
+            line.max_bit = line.max_bit.max(read_bit);
         }
-        line.end_bit = read_bit;
         line.last = Instant::now();
     }
     if trace::enabled() {
@@ -660,7 +767,7 @@ fn end_chunk(lines: &mut HashMap<u64, Line>, index: u32, mut chunk: Chunk, resta
 fn close_stale(lines: &mut HashMap<u64, Line>, now: Instant) {
     let over: Vec<u64> = lines
         .iter()
-        .filter(|(_, l)| l.playing.is_none() && now.saturating_duration_since(l.last) >= GAP)
+        .filter(|(_, l)| l.playing == 0 && now.saturating_duration_since(l.last) >= GAP)
         .map(|(&id, _)| id)
         .collect();
     for id in over {
@@ -679,10 +786,11 @@ fn close(id: u64, mut line: Line) {
         Event::new("xma_line")
             .num("line", id)
             .num("chunks", line.chunks)
-            .num("frames", line.taken / line.channels as u64)
+            .num("guessed", line.guessed)
+            .num("frames", line.max_at)
+            .num("written", line.written)
             .float("ms", line.last.saturating_duration_since(line.first).as_secs_f64() * 1000.0)
             .num("start_bit", line.start_bit)
-            .num("end_bit", line.end_bit)
             .str("prints", &prints_text(&line.prints))
             .str("outcome", outcome)
             .send();
@@ -713,39 +821,59 @@ mod tests {
         assert_eq!((s.input, s.packets, s.loops), (0x0099_0000, 5, 255));
     }
 
-    #[test]
-    fn chains_chunks_into_lines() {
+    fn shape(bit: u32, skip: u32, input: u32) -> Shape {
         let mut w = [0u32; 10];
-        w[0] = 40 | (1 << 20) | (23 << 22);
-        w[1] = 1 << 27;
-        w[2] = 32;
+        w[0] = 40 | (3 << 20) | (23 << 22);
+        w[1] = 40 | (1 << 27) | (skip << 24);
+        w[2] = bit;
+        w[4] = if input == 1 { 1 << 31 } else { 0 };
         w[5] = 0x0010_0000;
         w[6] = 0x0020_0000;
-        let first = Shape::parse(w);
+        Shape::parse(w)
+    }
+
+    #[test]
+    fn takes_the_chunks_of_its_input() {
         let now = Instant::now();
-        let mut line = new_line(&first, now);
-        line.end_bit = 30_000;
-        let next = |bit: u32, input: u32| {
-            let mut v = w;
-            v[2] = bit;
-            v[4] = if input == 1 { 1 << 31 } else { 0 };
-            v[0] |= 2 << 20;
-            v[1] |= 40;
-            Shape::parse(v)
-        };
-        // Where the last chunk stopped, or a little before it.
-        assert!(line.continued_by(&next(30_000, 0), now));
-        assert!(line.continued_by(&next(20_000, 0), now));
-        // Back at the start, or far ahead: another sound.
-        assert!(!line.continued_by(&next(32, 0), now));
-        assert!(!line.continued_by(&next(30_000 + SLACK_BITS + 1, 0), now));
+        let mut line = new_line(&shape(32, 0, 0), now);
+        line.max_bit = 30_000;
+        // Anywhere from its start to a little past where decoding stood.
+        assert!(line.takes(&shape(32, 0, 0), now));
+        assert!(line.takes(&shape(20_000, 1, 0), now));
+        assert!(!line.takes(&shape(30_000 + SLACK_BITS + 1, 0, 0), now));
         // On to the other input buffer.
-        assert!(line.continued_by(&next(32, 1), now));
-        // Still playing, or quiet too long.
-        line.playing = Some(3);
-        assert!(!line.continued_by(&next(30_000, 0), now));
-        line.playing = None;
-        assert!(!line.continued_by(&next(30_000, 0), now + GAP));
+        assert!(line.takes(&shape(32, 0, 1), now));
+        // Quiet too long, unless a chunk still plays.
+        assert!(!line.takes(&shape(20_000, 0, 0), now + GAP));
+        line.playing = 1;
+        assert!(line.takes(&shape(20_000, 0, 0), now + GAP));
+        // Before its first chunk: another sound.
+        let later = new_line(&shape(5_000, 0, 0), now);
+        assert!(!later.takes(&shape(32, 0, 0), now));
+    }
+
+    #[test]
+    fn places_chunks_by_frames_and_skips() {
+        let first = shape(32, 1, 0);
+        let mut line = new_line(&first, Instant::now());
+        assert_eq!(line.place(&first).0, 0);
+        // No input in memory here: frames are guessed from the bits.
+        let (at, exact) = line.place(&shape(32 + 2 * 740, 3, 0));
+        assert!(!exact);
+        assert_eq!(at, 2 * 512 + 2 * 128);
+        // The other buffer goes on a frame past the furthest chunk.
+        assert_eq!(line.place(&shape(32, 0, 1)).0, at + 512);
+        assert_eq!(line.guessed, 1);
+    }
+
+    #[test]
+    fn keeps_only_new_samples() {
+        let samples = [1i16, 2, 3, 4];
+        assert_eq!(past(&samples, 0, 0, 1), Some(vec![1, 2, 3, 4]));
+        assert_eq!(past(&samples, 2, 4, 1), Some(vec![3, 4]));
+        assert_eq!(past(&samples, 0, 4, 1), None);
+        assert_eq!(past(&samples, 6, 4, 1), Some(vec![0, 0, 1, 2, 3, 4]));
+        assert_eq!(past(&samples, 1, 2, 2), Some(vec![3, 4]));
     }
 
     #[test]

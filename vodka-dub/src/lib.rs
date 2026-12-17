@@ -16,6 +16,7 @@ mod pe;
 mod speech;
 mod xapu;
 mod xma;
+mod xma_frames;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
