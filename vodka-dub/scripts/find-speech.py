@@ -2,7 +2,8 @@
 
 Most voices the dump saves are effects and ambience. This ranks the WAV files
 of a folder by how much of them Silero VAD hears as speech, and can copy the
-speech files to another folder for translation.
+speech files to another folder for translation. Stereo files are skipped: the
+game's dialogue is mono, and stereo voices with singing are radio music.
 
 Requires: pip install silero-vad   (it brings PyTorch)
 
@@ -19,6 +20,11 @@ import wave
 import numpy as np
 
 RATE = 16_000
+
+
+def channels_of(path):
+    with wave.open(path) as w:
+        return w.getnchannels()
 
 
 def load(path):
@@ -46,6 +52,7 @@ def main():
     parser.add_argument("--top", type=int, default=50, help="how many files to list")
     parser.add_argument("--min-share", type=float, default=0.3, help="share of a file that must be speech")
     parser.add_argument("--min-speech", type=float, default=0.5, help="seconds of speech a file must have")
+    parser.add_argument("--stereo", action="store_true", help="also rank stereo files (music, mostly)")
     parser.add_argument("--copy-to", help="copy the files that pass to this folder")
     args = parser.parse_args()
 
@@ -58,8 +65,12 @@ def main():
     model = load_silero_vad()
 
     rows = []
+    stereo = 0
     for name in sorted(os.listdir(args.folder)):
         if not name.lower().endswith(".wav"):
+            continue
+        if not args.stereo and channels_of(os.path.join(args.folder, name)) > 1:
+            stereo += 1
             continue
         samples, seconds = load(os.path.join(args.folder, name))
         if samples is None or seconds < 0.3:
@@ -72,6 +83,8 @@ def main():
 
     passed = [r for r in rows if r[0] >= args.min_share and r[1] >= args.min_speech]
     passed.sort(key=lambda r: -r[1])
+    if stereo:
+        print(f"{stereo} stereo files skipped (music); --stereo ranks them too")
     print(f"{len(rows)} files, {len(passed)} with speech ({sum(r[1] for r in passed):.0f} s of speech)")
     for share, speech, seconds, name in passed[: args.top]:
         print(f"{share:4.0%} {speech:6.1f} s of {seconds:6.1f} s  {name}")
