@@ -60,25 +60,11 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     }
 }
 
-# The MSVC linker needs the Visual Studio environment. Git's link.exe
-# (usr\bin) has the same name and breaks the build if it comes first in PATH.
-if (-not $env:VSCMD_VER) {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    $vs = $null
-    if (Test-Path $vswhere) {
-        $env:PATH = "$(Split-Path $vswhere);$env:PATH"
-        $vs = & $vswhere -latest -prerelease -products * `
-            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath |
-            Select-Object -First 1
-    }
-    if (-not $vs) {
-        throw 'Visual Studio with "Desktop development with C++" not found.'
-    }
-    Write-Step "Loading the Visual Studio environment ($vs)"
-    $devShell = Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1'
-    & $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation *> $null
-}
-$env:PATH = (($env:PATH -split ';') | Where-Object { $_ -notmatch '\\Git\\usr\\bin' }) -join ';'
+# Rust finds the MSVC linker by itself (Visual Studio with "Desktop
+# development with C++"). Git's link.exe (usr\bin) has the same name and
+# breaks the build if it comes first in PATH, so Git's tool folders go.
+# Loading Launch-VsDevShell.ps1 is not needed and can hang without a console.
+$env:PATH = (($env:PATH -split ';') | Where-Object { $_ -notmatch '\\Git\\(usr\\bin|mingw64\\bin|bin)' }) -join ';'
 
 # --- Build -------------------------------------------------------------------
 
