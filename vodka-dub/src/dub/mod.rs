@@ -323,7 +323,8 @@ fn finish(rt: &Runtime, id: VoiceId, mut voice: Voice) {
             .float("ms", voice.started.elapsed().as_secs_f64() * 1000.0)
             .float("peak", f64::from(voice.peak))
             .num("prints", voice.prints.len())
-            .str("outcome", outcome);
+            .str("outcome", outcome)
+            .str("id", &dump::line_id(names.as_ref(), &voice.prints));
         if let Some(n) = &names {
             e = e.str("context", &n.0).str("other", &n.1);
         }

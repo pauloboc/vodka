@@ -26,9 +26,9 @@ VODKA loads the DLL by itself. The mod loader does not look inside the `vodka-du
 | `trace` | Phase 0: records the speech lines the game plays and the decoder voices in `trace\trace-*.jsonl` |
 | `dump` | Phase 1: saves each untranslated English line as `en\<id>.wav` and a row in `manifest.tsv`; lines that already have `ptbr\<id>.wav` are dubbed as in `on` |
 | `on` | Phases 2 and 3: plays `ptbr\<id>.wav` in place of the English line; a line without one plays in English |
+| `off` | Turns the mod off |
 
 While producing the dub, leave `mode = dump`: translated lines play in Portuguese and new lines keep being collected, with no mode switch. Ship `mode = on` to players, so that nothing is written to their disk.
-| `off` | Turns the mod off |
 
 The `LARP_DUB` environment variable also sets the mode and wins over `dub.ini`. The mod logs what it does to `vodka-dub\vodka-dub.log`.
 
@@ -44,12 +44,18 @@ The `LARP_DUB` environment variable also sets the mode and wins over `dub.ini`. 
 
 2. **Dump.** Play with `mode = dump`. Each line is saved once, in the longest version that played. The more of the game you play, the more lines you get.
 
-3. **Translate.** For each `en\<id>.wav`, your system makes `ptbr\<id>.wav`.
+3. **Pick the speech.** Most saved voices are effects and ambience. Rank them with a voice detector (`pip install silero-vad` first):
+
+   ```powershell
+   python scripts\find-speech.py mods\vodka-dub\en --copy-to speech
+   ```
+
+4. **Translate.** For each `en\<id>.wav`, your system makes `ptbr\<id>.wav`.
    - **Start:** the Portuguese line starts where the English one does. Keep the leading silence.
    - **Length:** the same as the English line or shorter. The game ends the voice on the English timing, and lip movement and subtitles follow it. Longer lines are sped up without changing pitch, up to `max_stretch` (1.25× by default), and whatever is still left over is cut with a fade.
    - **Format:** PCM WAV at 8, 16, 24 or 32 bits, or 32-bit float, at any sample rate and channel count.
 
-4. **Check the lines.**
+5. **Check the lines.**
 
    ```powershell
    python scripts\dubtool.py check mods\vodka-dub --todo mods\vodka-dub\todo.txt
@@ -57,7 +63,7 @@ The `LARP_DUB` environment variable also sets the mode and wins over `dub.ini`. 
 
    Shows coverage, which lines will be sped up or cut, unreadable files and what is left to translate.
 
-5. **Keep playing** with `mode = dump`. New `ptbr\` files are picked up at the next game start: those lines play in Portuguese and are no longer saved.
+6. **Keep playing** with `mode = dump`. New `ptbr\` files are picked up at the next game start: those lines play in Portuguese and are no longer saved.
 
 ## How it works
 
